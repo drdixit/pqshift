@@ -11,6 +11,7 @@ import re
 import secrets
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 from pqshift import languages, ranking, rules
 from pqshift.ai import STE, AIError, Ask, Question
@@ -136,20 +137,22 @@ def describe(
     lock=None,
 ) -> str:
     """Fill in what each site protects and what to do. Returns a note if AI could not be used."""
-    for site in report.sites:
-        if site.path not in project.assets and site.path not in project.guesses and (guess := _guess(site)):
-            project.guesses[site.path] = guess
-        site.step = site.step or default_step(site, project)
-    if not ask:
-        return ""
-    unread = [s for s in report.sites if not (s.connection or s.legacy_only or s.action == rules.KEY or s.path in project.assets)]
-    if len(unread) > MAX_FILES:
-        by_risk = {item.site.path: item.score for item in ranking.rank(project, unread)}
-        unread.sort(key=lambda s: (-by_risk.get(s.path, 0), not s.harvestable, s.path))
-    unread, left = unread[:MAX_FILES], len(unread) - MAX_FILES
+    guard = lock or nullcontext()
+    with guard:
+        for site in report.sites:
+            if site.path not in project.assets and site.path not in project.guesses and (guess := _guess(site)):
+                project.guesses[site.path] = guess
+            site.step = site.step or default_step(site, project)
+        if not ask:
+            return ""
+        unread = [s for s in report.sites if not (s.connection or s.legacy_only or s.action == rules.KEY or s.path in project.assets)]
+        if len(unread) > MAX_FILES:
+            by_risk = {item.site.path: item.score for item in ranking.rank(project, unread)}
+            unread.sort(key=lambda s: (-by_risk.get(s.path, 0), not s.harvestable, s.path))
+        unread, left = unread[:MAX_FILES], len(unread) - MAX_FILES
+        asked = {site.path: _question(project, site) for site in unread}
     cache_file = project.state_dir / "read.json"
     cache = _load(cache_file)
-    asked = {site.path: _question(project, site) for site in unread}
     system = SYSTEM.format(encryption=project.policy.encryption, signatures=project.policy.signatures, ste=STE)
     cache_salt = f"{ai_name}:{model}"
     keys = {path: hashlib.sha256((cache_salt + system + text).encode()).hexdigest() for path, text in asked.items()}
@@ -180,14 +183,9 @@ def describe(
         tmp = cache_file.with_name(f".{cache_file.name}.{secrets.token_hex(4)}.tmp")
         tmp.write_text(json.dumps(cache, indent=1), encoding="utf-8")
         os.replace(tmp, cache_file)
-    if lock:
-        with lock:
-            for site in unread:
-                if keys[site.path] in cache and site in report.sites:
-                    _apply(project, report, site, cache[keys[site.path]])
-    else:
+    with guard:
         for site in unread:
-            if keys[site.path] in cache:
+            if keys[site.path] in cache and site in report.sites:
                 _apply(project, report, site, cache[keys[site.path]])
     if problems:
         return f"{UNREAD}. Some data in the list is an estimate. {problems[0]}"

@@ -6,23 +6,40 @@ Python gets the closest reading. checks_other.py covers the other languages.
 """
 
 import ast
+import io
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from pqshift import codeview, languages, scanner
+from pqshift import codeview, languages, scanner, target
 from pqshift.config import Project
 from pqshift.scanner import ScanError, Site
 
 TEST_TIMEOUT = 600
 SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift", "target", ".gradle"}
 SAFE_IMPORTS = {"base64", "hashlib", "hmac", "json", "secrets", "struct", "typing", "collections", "dataclasses"}
-BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "globals", "vars", "locals", "breakpoint"}
+BANNED_CALLS = {"eval", "exec", "compile", "__import__", "__builtins__", "open", "getattr", "setattr", "delattr", "globals", "vars", "locals", "breakpoint"}
+DANGEROUS_MODULE_ATTRS = {
+    "os", "sys", "io", "builtins", "__builtins__", "_os", "_shutil", "shutil", "subprocess", "importlib",
+    "_sys", "_io", "codecs", "operator", "inspect", "types", "functools", "_create_fn",
+    "posixpath", "ntpath", "ctypes", "pickle", "marshal", "runpy", "pkgutil", "zipimport", "_thread",
+    "threading", "multiprocessing", "socket", "http", "urllib",
+    "get_type_hints", "ForwardRef", "_eval_type", "Binding", "bindings", "backends", "ffi", "_ffi", "lib", "_lib", "cffi", "_cffi_backend",
+}
+
+
+def is_allowed_cryptography_module(module: str) -> bool:
+    """Permit public cryptography exception/primitive submodules while blocking CFFI bindings and backends."""
+    return (
+        module in ("cryptography", "cryptography.exceptions", "cryptography.hazmat.primitives")
+        or module.startswith("cryptography.hazmat.primitives.")
+    )
 PQC_CLASSES = {
     "ML-KEM-768": ("MLKEM768PrivateKey", "MLKEM768PublicKey"),
     "ML-KEM-1024": ("MLKEM1024PrivateKey", "MLKEM1024PublicKey"),
@@ -59,6 +76,31 @@ class Edit:
     after: str
 
 
+def _unannotated_args(args: ast.arguments) -> str:
+    def strip(arg: ast.arg | None) -> ast.arg | None:
+        return None if arg is None else ast.arg(arg=arg.arg, annotation=None, type_comment=None)
+
+    clean = ast.arguments(
+        posonlyargs=[strip(a) for a in args.posonlyargs],
+        args=[strip(a) for a in args.args],
+        vararg=strip(args.vararg),
+        kwonlyargs=[strip(a) for a in args.kwonlyargs],
+        kw_defaults=args.kw_defaults,
+        kwarg=strip(args.kwarg),
+        defaults=args.defaults,
+    )
+    return ast.unparse(clean)
+
+
+def _parse_python(source: str) -> ast.AST:
+    """Parse Python source from UTF-8 bytes so PEP 263 coding cookies cannot hide statements."""
+    raw = source.encode("utf-8")
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+    if encoding not in ("utf-8", "utf-8-sig", "ascii"):
+        raise SyntaxError(f"Unsupported source encoding declaration: {encoding}")
+    return ast.parse(raw)
+
+
 def _interface(source: str) -> dict[str, str]:
     """Public functions, classes and constants that other files may rely on."""
     found = {}
@@ -66,7 +108,8 @@ def _interface(source: str) -> dict[str, str]:
     def add(node, prefix=""):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not node.name.startswith("_") or node.name == "__init__":
-                found[prefix + node.name] = ast.unparse(node.args)
+                kind = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
+                found[prefix + node.name] = kind + _unannotated_args(node.args)
         elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             found[prefix + node.name] = "class"
             for child in node.body:
@@ -79,7 +122,7 @@ def _interface(source: str) -> dict[str, str]:
             if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
                 found[node.target.id] = "constant"
 
-    for node in ast.parse(source).body:
+    for node in _parse_python(source).body:
         add(node)
     return found
 
@@ -106,7 +149,10 @@ def _imports(tree: ast.AST) -> set[str]:
 def check_safe(before: str, after: str) -> Check:
     """Refuse code that reaches for files, processes or packages the original didn't use."""
     name = "No unexpected imports or calls"
-    old_tree, tree = ast.parse(before), ast.parse(after)
+    try:
+        old_tree, tree = _parse_python(before), _parse_python(after)
+    except (SyntaxError, ValueError) as error:
+        return Check(name, False, str(error))
     allowed = _imports(old_tree)
     before_calls = {n.func.id for n in ast.walk(old_tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
     before_banned = {
@@ -126,6 +172,13 @@ def check_safe(before: str, after: str) -> Check:
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == "os" and id(n) not in old_os_attr_parents
     }
     before_dunders = {n.attr for n in ast.walk(old_tree) if isinstance(n, ast.Attribute) and n.attr.startswith("__")}
+    before_attrs = {n.attr for n in ast.walk(old_tree) if isinstance(n, ast.Attribute)}
+    before_from_imports = {
+        (n.module or "", item.name)
+        for n in ast.walk(old_tree)
+        if isinstance(n, ast.ImportFrom)
+        for item in n.names
+    }
     os_aliases = {"os"}
     os_imported = "os" in (allowed | _imports(tree))
     os_attr_parents = {
@@ -138,7 +191,9 @@ def check_safe(before: str, after: str) -> Check:
     }
     problems = []
     for module in sorted(_imports(tree) - allowed):
-        if module == "os" or module.split(".")[0] in SAFE_IMPORTS | {"cryptography"}:
+        if module == "os" or module.split(".")[0] in SAFE_IMPORTS:
+            continue
+        if module.split(".")[0] == "cryptography" and is_allowed_cryptography_module(module):
             continue
         problems.append(f"imports {module}")
     for node in ast.walk(tree):
@@ -151,6 +206,10 @@ def check_safe(before: str, after: str) -> Check:
             for item in node.names:
                 if item.name != "urandom":
                     problems.append(f"imports os.{item.name}")
+        elif isinstance(node, ast.ImportFrom):
+            for item in node.names:
+                if item.name in DANGEROUS_MODULE_ATTRS and (node.module or "", item.name) not in before_from_imports:
+                    problems.append(f"imports {node.module}.{item.name}")
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in os_aliases:
             for target in node.targets:
                 if isinstance(target, ast.Name):
@@ -174,6 +233,19 @@ def check_safe(before: str, after: str) -> Check:
                 problems.append(f"uses os.{node.attr} on line {node.lineno}")
         if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr not in before_dunders:
             problems.append(f"uses {node.attr} on line {node.lineno}")
+        if isinstance(node, ast.Attribute) and node.attr in DANGEROUS_MODULE_ATTRS and node.attr not in before_attrs:
+            problems.append(f"uses .{node.attr} on line {node.lineno}")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "open"
+            and "open" not in before_attrs
+            and (
+                any(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in node.args[:2])
+                or any(kw.arg == "mode" for kw in node.keywords)
+            )
+        ):
+            problems.append(f"calls .open() on line {node.lineno}")
     if problems:
         return Check(name, False, "; ".join(problems))
     return Check(name, True, "Only the original imports, the cryptography package and basic helpers.")
@@ -211,6 +283,7 @@ class _PqcUsageAnalyzer:
         self.assigned_keys: dict[tuple[str, str], tuple[str, int]] = {}
         self.used_assigned_keys: set[tuple[str, str]] = set()
         self.discarded_keys: list[tuple[str, int]] = []
+        self.scope_bindings: dict[str, set[str]] = {}
         self.func_returns: dict[str, str] = {}
         self._collect_imports()
 
@@ -308,6 +381,8 @@ class _PqcUsageAnalyzer:
         class_attrs: dict[str, str],
         self_names: set[str],
     ) -> str | None:
+        if isinstance(node, ast.Await):
+            return self._expr_kind(node.value, env, class_attrs, self_names)
         if isinstance(node, ast.Name):
             return env.get(node.id)
         if isinstance(node, ast.Attribute):
@@ -368,6 +443,47 @@ class _PqcUsageAnalyzer:
                 continue
             env[arg.arg] = next(iter(ann_algs)) if len(ann_algs) == 1 else "param"
         return env, self_names
+
+    def _function_bindings(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        bindings = {
+            arg.arg
+            for arg in (
+                *fn.args.posonlyargs,
+                *fn.args.args,
+                *fn.args.kwonlyargs,
+                *([fn.args.vararg] if fn.args.vararg else []),
+                *([fn.args.kwarg] if fn.args.kwarg else []),
+            )
+        }
+        global_names: set[str] = set()
+        nonlocal_names: set[str] = set()
+
+        def visit(node: ast.AST) -> None:
+            if node is not fn and isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bindings.add(node.name)
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bindings.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                bindings.update(
+                    alias.asname
+                    or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+                    for alias in node.names
+                )
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bindings.add(node.name)
+            elif isinstance(node, ast.Global):
+                global_names.update(node.names)
+            elif isinstance(node, ast.Nonlocal):
+                nonlocal_names.update(node.names)
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        visit(fn)
+        return bindings - global_names - nonlocal_names
 
     def _bind_targets(
         self,
@@ -504,7 +620,9 @@ class _PqcUsageAnalyzer:
             if codeview.is_legacy(".".join(next_scope)):
                 return
             fn_env, fn_self = self._fn_env(node, env, in_class=bool(scope) and bool(self_names))
-            self._walk_stmts(node.body, next_scope, fn_env, class_attrs, fn_self, ".".join(next_scope))
+            function_scope = ".".join(next_scope)
+            self.scope_bindings[function_scope] = self._function_bindings(node)
+            self._walk_stmts(node.body, next_scope, fn_env, class_attrs, fn_self, function_scope)
             return
 
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
@@ -532,7 +650,7 @@ class _PqcUsageAnalyzer:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.expr):
                 self._visit_expr(child, scope, env, class_attrs, self_names, scope_id)
-            elif isinstance(child, ast.stmt):
+            elif isinstance(child, (ast.stmt, ast.ExceptHandler, ast.withitem, ast.match_case)):
                 self._visit_node(child, scope, env, class_attrs, self_names, scope_id, in_class_body)
 
     def _visit_expr(
@@ -545,9 +663,17 @@ class _PqcUsageAnalyzer:
         scope_id: str,
     ) -> None:
         if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
-            key = (scope_id, expr.id)
-            if key in self.assigned_keys:
-                self.used_assigned_keys.add(key)
+            for cand in (".".join(scope[:i]) for i in range(len(scope), 0, -1)):
+                key = (cand, expr.id)
+                if key in self.assigned_keys:
+                    self.used_assigned_keys.add(key)
+                    break
+                if expr.id in self.scope_bindings.get(cand, set()):
+                    break
+            else:
+                key = ("module", expr.id)
+                if key in self.assigned_keys:
+                    self.used_assigned_keys.add(key)
         elif isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
             if isinstance(expr.value, ast.Name) and expr.value.id in self_names and scope:
                 class_key = (".".join(scope[:-1]), f"self.{expr.attr}")
@@ -580,6 +706,10 @@ class _PqcUsageAnalyzer:
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
                 self._visit_expr(child, scope, env, class_attrs, self_names, scope_id)
+            elif isinstance(child, ast.comprehension):
+                self._visit_expr(child.iter, scope, env, class_attrs, self_names, scope_id)
+                for cond in child.ifs:
+                    self._visit_expr(cond, scope, env, class_attrs, self_names, scope_id)
 
     def has_valid_op(self, ops: set[str], wanted: str) -> bool:
         if wanted in ops or "loaded" in ops:
@@ -605,7 +735,7 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
         for use in uses
         if not use.type_only and not codeview.is_legacy(use.scope)
     ]
-    tree = ast.parse(after)
+    tree = _parse_python(after)
     for node in ast.walk(tree):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and codeview.is_legacy(node.name):
             for call in ast.walk(node):
@@ -648,6 +778,11 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
     return Check(name, True, f"New data uses {' and '.join(needed)}.{tail}")
 
 
+def _python_legacy_only_import(tree: ast.AST, line: int) -> bool:
+    """True if classical bindings imported on `line` are only referenced inside _legacy_* code (or type hints)."""
+    return codeview.legacy_only_import(tree, line)
+
+
 def check_rescan(site: Site, after: str) -> Check:
     name = "The scanner agrees"
     try:
@@ -655,7 +790,14 @@ def check_rescan(site: Site, after: str) -> Check:
     except ScanError as error:
         return Check(name, False, str(error))
     if site.path.endswith(".py"):
-        left = [f for f in findings if not codeview.is_legacy(codeview.scope_at(after, f.line))]
+        tree = _parse_python(after)
+        left = [
+            f for f in findings
+            if not (
+                codeview.is_legacy(codeview.scope_at(after, f.line))
+                or _python_legacy_only_import(tree, f.line)
+            )
+        ]
     else:
         lines = after.splitlines()
         left = [f for f in findings if not (codeview.in_legacy(lines, f.line) or codeview.is_import(f.snippet))]
@@ -708,7 +850,10 @@ def _copy(project: Project, copy: Path, skip_node_modules: set[str] = ()) -> Non
 def test_plan(project: Project, path: str) -> tuple[str, list[str]] | None:
     """Return the folder and command to test with: from pqshift.toml, else guessed."""
     if project.test_command:
-        return ".", [part.replace("{python}", sys.executable) for part in project.test_command]
+        cmd = [part.replace("{python}", sys.executable) for part in project.test_command]
+        if cmd[0] and not (os.sep in cmd[0] or "/" in cmd[0]):
+            cmd[0] = target.which(cmd[0]) or cmd[0]
+        return ".", cmd
     return languages.test_command(project.root, path)
 
 
@@ -738,10 +883,15 @@ def check_tests(copy: Path, folder: str, command: list[str]) -> Check:
     name = "The project's tests pass"
     env = _isolated_env(copy.parent)
     here = copy / folder
+    if not command or not command[0]:
+        return Check(name, False, "The configured test command is empty.")
     exe_name = Path(command[0]).name.lower()
-    if exe_name.startswith("python"):
+    if exe_name.startswith(("python", "pytest", "py.test")) or ("-m" in command and "pytest" in command):
         # Ensure the copied tree shadows any editable install inside the target's .venv.
-        env["PYTHONPATH"] = str(copy) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        paths = [str(here), str(copy)] if here != copy else [str(copy)]
+        if env.get("PYTHONPATH"):
+            paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(paths)
     if command[0].startswith("gradlew") or command[0].startswith("mvnw"):
         command = [str(here / command[0]), *command[1:]]
     try:
@@ -778,7 +928,7 @@ def run_tests(project: Project, path: str, after: str | None = None, edits: tupl
             for edit in edits:
                 (copy / edit.path).write_bytes(edit.after.encode("utf-8"))
         if pkg_dirs:
-            npm = shutil.which("npm")
+            npm = target.which("npm")
             if not npm:
                 return Check(name, False, "npm is needed to install updated Node dependencies.")
             npm_env = _isolated_env(Path(folder))
@@ -805,7 +955,7 @@ def run_all(
             ("It is valid Python", lambda: _valid_python(after)),
             (other.CALLABLE, lambda: check_interface(before, after)),
             ("No unexpected imports or calls", lambda: check_safe(before, after)),
-            (other.REPLACED, lambda: check_replacement(project, site, after) if codeview.read(before)[0] else other.check_replacement(site, after)),
+            (other.REPLACED, lambda: check_replacement(project, site, after)),
             ("The scanner agrees", lambda: check_rescan(site, after)),
         ]
     elif languages.of(site.path) is languages.CONFIG:
@@ -844,7 +994,7 @@ def run_all(
 
 def _valid_python(source: str) -> Check:
     try:
-        ast.parse(source)
+        _parse_python(source)
     except (SyntaxError, ValueError) as error:
         return Check("It is valid Python", False, str(error))
     return Check("It is valid Python", True, "Parsed without errors.")

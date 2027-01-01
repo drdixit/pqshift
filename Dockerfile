@@ -45,8 +45,11 @@ COPY --from=builder /opt/pqshift/qscan /opt/pqshift/qscan
 COPY sample_bank /app/sample_bank
 
 ARG INSTALL_AGY=1
+ARG AGY_VERSION=
+ARG AGY_SHA256=
 RUN if [ "$INSTALL_AGY" = "1" ]; then \
-        PQSHIFT_HOME=/opt/pqshift /opt/venv/bin/python -m pqshift.antigravity --install --link /usr/local/bin/agy; \
+        PQSHIFT_HOME=/opt/pqshift PQSHIFT_AGY_VERSION="$AGY_VERSION" PQSHIFT_AGY_SHA256="$AGY_SHA256" \
+        /opt/venv/bin/python -m pqshift.antigravity --install --link /usr/local/bin/agy; \
     fi
 
 ARG UID=1000
@@ -57,7 +60,7 @@ RUN (getent group "$GID" >/dev/null || groupadd -g "$GID" pqshift) \
     && chown -R "${UID}:${GID}" /data /workspace \
     && chmod 0700 /data/home
 
-RUN printf '#!/bin/sh\nset -eu\nmkdir -p /data/home /data/pqshift /workspace 2>/dev/null || true\nchmod 700 /data/home 2>/dev/null || true\nif [ -d /app/sample_bank ] && [ -d /workspace ] && [ -z "$(ls -A /workspace 2>/dev/null)" ]; then\n  cp -a /app/sample_bank/. /workspace/ 2>/dev/null || true\nfi\nexec "$@"\n' > /usr/local/bin/pqshift-entry \
+RUN printf '#!/bin/sh\nset -eu\nif ! mkdir -p /data/home /data/pqshift 2>/dev/null || ! chmod 700 /data/home 2>/dev/null || [ ! -w /data/home ] || [ ! -w /data/pqshift ]; then\n  echo "Error: /data/home and /data/pqshift must be writable by UID=$(id -u) GID=$(id -g)." >&2\n  exit 1\nfi\nmkdir -p /workspace 2>/dev/null || true\nif [ -d /app/sample_bank ] && [ -d /workspace ] && [ -z "$(ls -A /workspace 2>/dev/null)" ]; then\n  cp -a /app/sample_bank/. /workspace/ 2>/dev/null || true\nfi\nexec "$@"\n' > /usr/local/bin/pqshift-entry \
     && chmod 755 /usr/local/bin/pqshift-entry
 
 ENV PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \

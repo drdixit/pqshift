@@ -13,7 +13,7 @@ NONE = "No change needed"
 
 PQC_NAME = re.compile(
     r"\b(?:X25519|SecP256r1|SecP384r1|P256|x25519_?)?(?:ML[-_]?KEM[-_]?(?:512|768|1024)?|ML[-_]?DSA(?:[-_]?(?:44|65|87))?|"
-    r"SLH[-_]?DSA|Kyber[-_]?(?:512|768|1024)|CRYSTALS[-_ ](?:Kyber|Dilithium)|Dilithium[-_]?[235]|SPHINCS|Falcon[-_]?(?:512|1024)|sntrup761)\b",
+    r"SLH[-_]?DSA|Kyber[-_]?(?:512|768|1024)|CRYSTALS[-_ ](?:Kyber|Dilithium)|Dilithium[-_]?[235]|SPHINCS|Falcon[-_]?(?:512|1024)|sntrup761)(?:(?<=\d)(?!\d)|\b|(?=_))",
     re.IGNORECASE,
 )
 PQC_CLUES = ("kem", "dsa", "kyber", "dilithium", "sphincs", "falcon", "sntrup")  # a quick test before the slow one
@@ -82,7 +82,7 @@ EXTRA = [
 
 NOT_LIVE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|__mocks__|specs?|e2e|testdata|test-?fixtures?|fixtures?|mocks?|examples?|demos?|samples?|docs?|benchmarks?|test-?utils?)/|"
-    r"/src/\w*[tT]est\w*/|(?:^|/)test_[^/]+$|[._-](?:test|tests|spec|stories|e2e)\.[^/]+$|(?:Tests?|IT|Spec|TestCase)\.(?:java|kt|cs|swift|php|scala)$|"
+    r"(?:^|/)src/(?:test|tests|androidTest|test-?fixtures?)/|(?:^|/)test_[^/]+$|[._-](?:test|tests|spec|stories|e2e)\.[^/]+$|(?:Tests?|IT|Spec|TestCase)\.(?:java|kt|cs|swift|php|scala)$|"
     r"(?:^|/)(?:conftest\.py|pqshift\.toml)$|\.(?:md|mdx|rst|adoc|txt|csr)$|[\w.]+[._]Tests?/|(?:^|/)(?:Unit|Integration)Tests?/"
 )
 

@@ -32,7 +32,7 @@ class PaymentSigner:
 
     def verify(self, signed: dict) -> bool:
         """True only if the instruction is exactly what was signed."""
-        if signed["alg"] != ALG:
+        if not isinstance(signed, dict) or signed.get("alg") != ALG:
             return False
         try:
             pem = self._keyring.get(signed["kid"], PURPOSE)
@@ -42,6 +42,6 @@ class PaymentSigner:
                 canonical(signed["instruction"]),
                 ec.ECDSA(hashes.SHA256()),
             )
-        except (InvalidSignature, KeyError, ValueError):
+        except (InvalidSignature, KeyError, ValueError, TypeError):
             return False
         return True

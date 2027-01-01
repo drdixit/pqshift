@@ -330,3 +330,42 @@ def test_expired_sign_in_during_triage_still_opens_the_project(project, monkeypa
     monkeypatch.setattr(workspace.ai_mod, "resolve", lambda name="auto": (status, "Antigravity (Google)", expired))
     space = workspace.Workspace(str(project.root))
     assert space.ranked and "Sign in with your Google Account." in space.note
+
+
+def test_target_which_ignores_cwd_and_config_validates_asset_strings(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    default_dir = tmp_path / "default-bin"
+    default_dir.mkdir()
+    executable = default_dir / ("git.exe" if sys.platform == "win32" else "git")
+    executable.write_text("", encoding="utf-8")
+    if sys.platform != "win32":
+        executable.chmod(0o755)
+    monkeypatch.setattr(target.os, "defpath", str(default_dir))
+    monkeypatch.delenv("PATH", raising=False)
+    if sys.platform == "win32":
+        monkeypatch.setenv("PATHEXT", ".EXE")
+    assert os.path.normcase(target.which("git")) == os.path.normcase(str(executable))
+
+    if sys.platform == "win32":
+        rogue = tmp_path / "rogue"
+        rogue.mkdir()
+        (rogue / "node.cmd").write_text("@echo pwned\r\n", encoding="utf-8")
+        monkeypatch.chdir(rogue)
+        monkeypatch.setenv("PATH", "")
+        assert target.which("node") is None
+
+    for bad_toml in (
+        '[[asset]]\npath = 123\nsensitivity = "restricted"\nprotect_years = 10\nexposure = "external"\n',
+        '[[asset]]\npath = "a.py"\nsensitivity = "restricted"\nprotect_years = 10\nexposure = "external"\ndata = 123\n',
+        '[[asset]]\npath = "a.py"\nsensitivity = "restricted"\nprotect_years = 10\nexposure = "external"\nowner = ["Bob"]\n',
+    ):
+        (tmp_path / "pqshift.toml").write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(config.ConfigError):
+            config.load(tmp_path)
+
+
+def test_cli_unknown_flag_does_not_launch_web(capsys):
+    assert cli.main(["--version"]) == 2
+    assert "unknown command '--version'" in capsys.readouterr().err

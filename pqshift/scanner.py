@@ -4,6 +4,8 @@ qScan from pqc-tools does the first pass. rules.py corrects it, codeview.py read
 closely, and platform.py checks the versions that decide how connections are protected.
 """
 
+import ast
+import io
 import json
 import os
 import re
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import threading
 import time
+import tokenize
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -21,7 +24,7 @@ from pathlib import Path
 
 from pqshift import codeview, languages, platform, rules
 from pqshift.config import Project
-from pqshift.target import home
+from pqshift.target import home, which as _which
 
 LOCKED = Path(__file__).resolve().parent / "qscan"  # package.json and the lock file that pin qScan
 SKIP_FOLDERS = {
@@ -105,7 +108,7 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
     entry = folder / "node_modules/@quantakrypto/qscan/dist/cli.js"
     if entry.is_file():
         return entry
-    npm = shutil.which("npm")
+    npm = _which("npm")
     if not npm:
         raise ScanError("Node.js 20 or newer is necessary. Install it from https://nodejs.org. Then do the scan again.")
     with _qscan_lock:
@@ -136,7 +139,7 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
 
 def run_qscan(root: Path, source: tuple[str, ...], progress: Callable[[str], None] = lambda message: None) -> list[Finding]:
     """Scan folders or single files under root and return qScan's findings, unchanged."""
-    node = shutil.which("node")
+    node = _which("node")
     if not node:
         raise ScanError("Node.js 20 or newer is necessary. Install it from https://nodejs.org. Then do the scan again.")
     entry = qscan_path(progress)
@@ -231,20 +234,61 @@ _STR_OR_BLOCK_COMMENT = re.compile(
     r'(/\*[\s\S]*?\*/|<!--[\s\S]*?-->)'
 )
 _STR_OR_ANY_COMMENT = re.compile(
-    r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'("""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
     r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#(?!include|\[|!|define|if|end|el)[^\n]*)',
     re.M,
 )
-_PY_DOCSTRING = re.compile(r'^[ \t]*(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\')', re.M)
 
 
 def _strip_block_comments(text: str) -> str:
     return _STR_OR_BLOCK_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
 
 
+def _strip_python_comments_and_docstrings(text: str) -> str:
+    """Strip Python # comments and standalone docstrings while preserving line count and assigned strings."""
+    docstring_spans: set[tuple[int, int]] = set()
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                docstring_spans.add((node.lineno, node.end_lineno or node.lineno))
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError):
+        return _STR_OR_ANY_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
+
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return text
+    offsets = [0]
+    for line in lines[:-1]:
+        offsets.append(offsets[-1] + len(line))
+
+    def pos(row: int, col: int) -> int:
+        return offsets[row - 1] + col
+
+    out: list[str] = []
+    cursor = 0
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT or (
+            tok.type == tokenize.STRING
+            and any(start_row <= tok.start[0] and tok.end[0] <= end_row for start_row, end_row in docstring_spans)
+        ):
+            start_idx = pos(*tok.start)
+            end_idx = pos(*tok.end)
+            out.append(text[cursor:start_idx])
+            out.append("\n" * tok.string.count("\n"))
+            cursor = end_idx
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def _strip_comments_for_pqc(path: str, text: str) -> str:
     if path.endswith(".py"):
-        text = _PY_DOCSTRING.sub(lambda m: "\n" * m[0].count("\n"), text)
+        return _strip_python_comments_and_docstrings(text)
     return _STR_OR_ANY_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
 
 
@@ -285,17 +329,34 @@ def _read(root: Path, path: str, size: int) -> _Read:
     return out
 
 
+_STRING_LITERAL = re.compile(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`')
+_STRING_EXTRA = {"pqshift-algorithm-name", "pqshift-noble-curves", "secp256k1-usage"}
+
+
+def _strip_strings(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        literal = match[0]
+        if literal.startswith("`"):
+            expressions = re.findall(r"(?<!\\)\$\{([^{}]*)\}", literal)
+            return "\n".join(expressions) + "\n" * literal.count("\n")
+        return '""' + "\n" * literal.count("\n")
+
+    return _STRING_LITERAL.sub(replace, text)
+
+
 def _extra(path: str, text: str) -> list[Finding]:
     found = []
-    clean = _PY_DOCSTRING.sub(lambda m: "\n" * m[0].count("\n"), _strip_block_comments(text)) if path.endswith(".py") else _strip_block_comments(text)
+    no_comments = _strip_comments_for_pqc(path, text)
+    no_strings = _strip_strings(no_comments)
     for rule, suffixes, pattern, algorithm, category, message in rules.EXTRA:
         if path.endswith(suffixes):
-            for match in pattern.finditer(clean):
+            target = no_comments if rule in _STRING_EXTRA else no_strings
+            for match in pattern.finditer(target):
                 start = match.start() + len(match[0]) - len(match[0].lstrip())
-                begin = clean.rfind("\n", 0, start) + 1
-                snippet = clean[begin:].split("\n", 1)[0].strip()[:200]
+                begin = target.rfind("\n", 0, start) + 1
+                snippet = target[begin:].split("\n", 1)[0].strip()[:200]
                 if not rules.COMMENT.match(snippet):
-                    line = clean.count("\n", 0, begin) + 1
+                    line = target.count("\n", 0, begin) + 1
                     found.append(Finding(path, line, rule, algorithm, category, "high" if category == "kem" else "medium", message, snippet))
     return found
 
@@ -318,7 +379,7 @@ def findings_in(root: Path, path: str) -> list[Finding]:
     """Scan one file. Used to check a draft without scanning the whole project again."""
     text = (root / path).read_bytes().decode("utf-8", errors="replace")
     clean_lines = _clean_code_lines(path, text)
-    return _combine([f for f in run_qscan(root, (path,)) if _ours(f, clean_lines)], _extra(path, text), text)
+    return _combine([f for f in run_qscan(root, (path,)) if _ours(f, clean_lines)], _extra(path, text), text, path)
 
 
 def _ours(finding: Finding, clean_lines: list[str] | None = None) -> bool:
@@ -330,8 +391,8 @@ def _ours(finding: Finding, clean_lines: list[str] | None = None) -> bool:
     )
 
 
-def _combine(found: list[Finding], extra: list[Finding], text: str) -> list[Finding]:
-    clean = _strip_comments_for_pqc("", text)
+def _combine(found: list[Finding], extra: list[Finding], text: str, path: str = "") -> list[Finding]:
+    clean = _strip_comments_for_pqc(path, text)
     if any(rules.PQC_NAME.search(line) and not rules.COMMENT.match(line) for line in clean.splitlines()):
         found = [f for f in found if not f.rule.startswith("proxy-")]
     lines = {f.line for f in found}
@@ -381,7 +442,7 @@ def survey(project: Project, progress: Callable[[str], None] = lambda message: N
             report.done.append(item.pqc)
         found = by_file.pop(item.path, [])
         text = item.text or (_text(project.root, item.path) if found or item.extra else "")
-        site = _site(item.path, _combine(found, item.extra, text), text)
+        site = _site(item.path, _combine(found, item.extra, text, item.path), text)
         if site:
             _file_away(report, site)
     for path, found in by_file.items():  # files we skip but qScan reads, such as key stores
@@ -423,6 +484,8 @@ def _connections(report: Report, found: list[platform.Runtime]) -> None:
         taken = next((s for s in report.sites if s.path == path), None)
         if taken:  # one item per file, because one draft covers it
             taken.findings += findings
+            if languages.of(path) is not None and not taken.legacy_only and (item.verdict == platform.OLD or item.rule == "runtime-node"):
+                taken.draftable = True
             if item.step and item.step not in taken.step:
                 taken.step = " ".join(filter(None, (taken.step, item.step)))
             continue
@@ -438,6 +501,7 @@ def rescan(project: Project, report: Report, path: str, findings: list[Finding] 
     """Refresh one file after a change was applied to it."""
     for group in (report.sites, report.waiting, report.leave):
         group[:] = [site for site in group if site.path != path]
+    report.not_live[:] = [p for p in report.not_live if p != path]
     report.done[:] = [done for done in report.done if done.file != path]
     text = (project.root / path).read_bytes().decode("utf-8", errors="replace")
     found = findings_in(project.root, path) if findings is None else findings
@@ -504,10 +568,19 @@ def _python_site(path: str, findings: list[Finding], source: str) -> Site | None
         decides_role = (use.module, use.name) in codeview.NAME_ROLE or use.name == "PKCS1v15"
         if use.line in reported or not use.called or not decides_role:
             continue
+        use_role = codeview.NAME_ROLE.get((use.module, use.name))
+        if use_role == codeview.SIGNS:
+            category = "signature"
+        elif use_role == codeview.AGREES:
+            category = "key-exchange"
+        elif use_role == codeview.ENCRYPTS:
+            category = "kem"
+        else:
+            category = "signature" if codeview.SIGNS in seen_roles else "kem"
         findings.append(
             Finding(
                 file=path, line=use.line, rule="pqshift-padding-or-curve-use", algorithm=use.family,
-                category="signature" if codeview.SIGNS in seen_roles else "kem", severity="high",
+                category=category, severity="high",
                 message=f"Uses {use.name} with a classical {use.family} key.",
                 snippet=lines[use.line - 1].strip(),
             )
@@ -519,7 +592,12 @@ def _python_site(path: str, findings: list[Finding], source: str) -> Site | None
     action = min((a for a, _ in actions.values()), key=ORDER.index)
     reason = next((r for a, r in actions.values() if a == action and r), "")
     roles = {CATEGORY_ROLE[f.category] for f in findings if f.category in CATEGORY_ROLE}
-    legacy_only = all(codeview.is_legacy(codeview.scope_at(source, f.line)) for f in findings)
+    tree = ast.parse(source)
+    legacy_only = all(
+        codeview.is_legacy(codeview.scope_at(source, f.line))
+        or codeview.legacy_only_import(tree, f.line)
+        for f in findings
+    )
     return Site(
         path, _ordered(findings), sorted({use.family for use in uses}), sorted(seen_roles or roles),
         legacy_only=legacy_only, action=action, reason=reason,

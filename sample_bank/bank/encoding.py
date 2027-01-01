@@ -9,7 +9,7 @@ def b64(data: bytes) -> str:
 
 
 def unb64(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text)
+    return base64.b64decode(text.encode("ascii"), altchars=b"-_", validate=True)
 
 
 def canonical(value) -> bytes:

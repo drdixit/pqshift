@@ -131,3 +131,19 @@ def test_star_and_semicolon_code_lines_are_not_comments_while_block_continuation
     assert len(report.sites) == 1
     assert [f.line for f in report.sites[0].findings] == [6]
     assert [f.line for f in scanner.findings_in(tmp_path, "sign.c")] == [6]
+
+
+def test_extra_ignores_inline_comments_and_strings_and_in_legacy_skips_col0_comments():
+    assert scanner._extra("app.js", 'const msg = "Do not use new JSEncrypt()";\nconst x = 1; // new JSEncrypt()\n') == []
+    assert scanner._extra("auth.c", 'const char* note = "legacy ed25519_sign(a, b)";\nint ok = 1; // ed25519_sign(a, b)\n') == []
+    template = "const value = `Key: ${new JSEncrypt().encrypt(data)}`;\n"
+    assert [finding.rule for finding in scanner._extra("app.js", template)] == ["pqshift-jsencrypt"]
+
+    proxy_hit = scanner.Finding("nginx.py", 5, "proxy-nginx-tls", "TLS", "key-exchange", "medium", "weak", "")
+    assert scanner._combine([proxy_hit], [], '"""ML-KEM-768"""\nx = 1\n', "nginx.py") == [proxy_hit]
+
+    java_lines = ["class Auth {", "    public boolean legacyVerify() {", "// TODO", '        Signature.getInstance("SHA256withRSA");', "    }", "}"]
+    assert codeview.in_legacy(java_lines, 4)
+    assert rules.is_live("src/attestation/verify.py")
+    assert rules.is_live("src/latest/vault.py")
+    assert not rules.is_live("src/androidTest/java/Helper.java")

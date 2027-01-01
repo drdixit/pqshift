@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 
-from pqshift import antigravity, claude
+from pqshift import antigravity, claude, target
 from pqshift.ai import AIError, AIStatus, AuthRequiredError
 
 URL_HOSTS = ("claude.ai", "claude.com")
@@ -13,7 +13,7 @@ FAILED = "Couldn't log in:"
 
 
 def find() -> str:
-    exe = shutil.which("claude")
+    exe = target.which("claude")
     if not exe:
         raise AIError(claude.probe().message)
     return exe
@@ -48,7 +48,7 @@ class ClaudeLoginSession(antigravity.LoginSession):
 def login() -> AIStatus:
     """Sign in from a terminal. Claude Code talks to the person itself."""
     try:
-        done = subprocess.run([find(), "auth", "login"], timeout=antigravity.LOGIN_TIMEOUT)
+        done = subprocess.run(claude._cli_command(find(), "auth", "login"), timeout=antigravity.LOGIN_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise AIError("The Claude sign-in did not complete in 5 minutes.") from None
     except OSError as error:

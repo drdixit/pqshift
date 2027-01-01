@@ -290,6 +290,42 @@ def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypat
     assert entries == [] and intact is False
 
 
+def test_review_rollback_keeps_newer_file_content(project, monkeypatch):
+    from pqshift.scanner import Site
+
+    tested = project.with_tests(False)
+    original = "[project]\nname = 'x'\n"
+    newer = "[project]\nname = 'edited elsewhere'\n"
+    (project.root / "pyproject.toml").write_bytes(original.encode("utf-8"))
+    site = Site("app/vault.py", [], ["RSA"], ["encryption"])
+    draft = drafter.Draft(
+        PQC_VAULT,
+        "Moved to ML-KEM.",
+        [],
+        [],
+        [checks.Check("ok", True, "ok")],
+        1,
+        "test",
+        edits=(checks.Edit("pyproject.toml", original, original + "dependencies = ['cryptography>=51']\n"),),
+    )
+    reviews = review.Reviews(tested)
+    record = reviews.save(site, RSA_VAULT, draft)
+    orig_replace = review._replace
+    calls = {"n": 0}
+
+    def edit_then_fail(path, text):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            (project.root / "pyproject.toml").write_bytes(newer.encode("utf-8"))
+            raise OSError("disk full")
+        return orig_replace(path, text)
+
+    monkeypatch.setattr(review, "_replace", edit_then_fail)
+    with pytest.raises(review.ReviewError, match="newer file content was kept"):
+        reviews.approve(record["id"], "Priya", record["after_sha256"])
+    assert (project.root / "pyproject.toml").read_text(encoding="utf-8") == newer
+
+
 def test_state_cache_matches_uncached_bytes_and_invalidates_on_draft_or_log_change(project):
     site = scanner.scan(project)[0]
     reviews = review.Reviews(project)
@@ -514,3 +550,245 @@ def test_concurrent_processes_keep_log_chain_intact(tmp_path):
     entries, intact = reviews.history()
     assert len(entries) == 60
     assert intact is True
+
+
+def test_approve_rolls_back_on_non_oserror_log_failure_and_plan_creates_parent_dir(saved, tmp_path, monkeypatch):
+    project, reviews, record = saved
+    monkeypatch.setattr(reviews, "_log", lambda *a, **kw: (_ for _ in ()).throw(review.ReviewError("log failure")))
+    with pytest.raises(review.ReviewError, match="log failure"):
+        reviews.approve(record["id"], "Priya", record["after_sha256"])
+    assert current(project) == RSA_VAULT
+    assert reviews.get(record["id"])["status"] == review.READY
+
+    out_plan = tmp_path / "nested" / "dir" / "plan.md"
+    assert cli.main(["plan", str(project.root), "--ai", "off", "-o", str(out_plan)]) == 0
+    assert out_plan.is_file()
+
+
+def test_web_draft_and_approve_block_during_post_login_triage(project, monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(web.antigravity, "find_agy", lambda: "agy")
+    monkeypatch.setattr(
+        web.antigravity,
+        "probe",
+        lambda: ai.AIStatus("antigravity", "Antigravity (Google)", True, False),
+    )
+
+    (project.root / "app" / "extra.py").write_bytes(RSA_VAULT.encode())
+    app = web.create_app(str(project.root), ai="antigravity")
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.post("/api/open", json={"target": str(project.root)}, headers=headers).status_code == 202
+    for _ in range(200):
+        if not client.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.05)
+
+    # Simulate active post-login triage via a blocking LoginSession -> triage_ai
+    class FakeSession:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def wait(self):
+            return ai.AIStatus("antigravity", "Antigravity (Google)", True, True, account="u@example.com")
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(web.antigravity, "LoginSession", FakeSession)
+    monkeypatch.setattr(web.antigravity, "ask_antigravity", lambda q: (entered.set(), release.wait(timeout=3.0), {"files": []})[2])
+    assert client.post("/api/ai/login", json={}, headers=headers).status_code == 202
+    assert entered.wait(timeout=5.0)
+    try:
+        assert client.post("/api/draft", json={"path": "app/vault.py"}, headers=headers).status_code == 409
+        assert client.post("/api/approve", json={"draft": "x", "reviewer": "Priya", "sha256": "y"}, headers=headers).status_code == 409
+    finally:
+        release.set()
+        for _ in range(200):
+            if not client.get("/api/jobs").get_json()["ai_triage"]["running"]:
+                break
+            time.sleep(0.05)
+
+
+def test_frontend_copy_fallback_fast_open_error_and_sign_in_redirect():
+    import shutil
+    import subprocess
+    from conftest import ROOT
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is not installed")
+    static_dir = (ROOT / "pqshift" / "web" / "static").as_uri()
+    script = f"""
+class FakeNode {{
+  constructor(tag) {{
+    this.tagName = tag?.toUpperCase(); this.localName = tag; this.nodeType = tag ? 1 : 3;
+    this.childNodes = []; this.attrs = {{}}; this.style = {{}};
+    this.dataset = {{ token: "t", sample: "", workspace: "", inDocker: "" }};
+    this.classList = {{ toggle() {{}}, add() {{}}, remove() {{}} }};
+    this.scrollHeight = 100; this.scrollTop = 0; this.clientHeight = 100;
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  insertBefore(n) {{ if (!this.childNodes.includes(n)) this.childNodes.push(n); }}
+  remove() {{}} querySelectorAll() {{ return []; }} querySelector() {{ return null; }} focus() {{}}
+}}
+const byIdMap = {{ app: new FakeNode("div"), notice: new FakeNode("div") }};
+globalThis.document = {{
+  body: new FakeNode("body"), hidden: false, title: "",
+  createElement: (t) => new FakeNode(t), createElementNS: (_, t) => new FakeNode(t),
+  createTextNode: (t) => Object.assign(new FakeNode(null), {{ data: t }}),
+  getElementById: (id) => byIdMap[id], querySelector: () => null, addEventListener: () => {{}},
+}};
+globalThis.location = {{ hash: "", pathname: "/" }};
+globalThis.history = {{ pushState: () => {{}}, replaceState: () => {{}} }};
+globalThis.scrollTo = () => {{}}; globalThis.addEventListener = () => {{}};
+globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}} }};
+Object.defineProperty(globalThis, "navigator", {{
+  value: {{ clipboard: {{ writeText: async () => {{ throw new Error("denied"); }} }} }},
+  configurable: true,
+}});
+const state = {{
+  project: "sample_bank", headline: "1", note: "",
+  opening: {{ running: false, message: "", error: "bad_dir is not a folder", target: "bad_dir", steps: [] }},
+  ai: {{ providers: [{{ id: "antigravity", name: "Antigravity", installed: true, logged_in: false }}] }},
+  ai_setup: {{}}, ai_login: {{}}, ai_triage: {{}},
+  can_draft: false, run_tests: false,
+  items: [{{ path: "bank/kyc.py", score: 90, band: "Fix now", data: "P", owner: "U", algorithms: ["RSA"], becomes: ["ML-KEM-768"], step: "x", action: "Fix in code", draftable: true, upgraded: false, tests: "", parts: [], findings: [], facts: null, draft: null }}],
+  aside: [], log: [], log_intact: true,
+  jobs: {{ "bank/kyc.py": {{ running: false, message: "", error: "Sign in expired", steps: [] }} }},
+  approving: {{}}, milestones: null,
+}};
+globalThis.fetch = async (url) => ({{
+  ok: true, status: url === "/api/open" ? 202 : 200,
+  json: async () => url === "/api/open" ? {{ running: true, error: "" }} : structuredClone(state),
+}});
+await import("{static_dir}/app.js");
+const {{ store, ui, openProject, ai, refresh, attempt }} = await import("{static_dir}/store.js");
+const {{ startAI, aiScreen }} = await import("{static_dir}/work.js");
+await new Promise((r) => setTimeout(r, 30));
+
+await ai.copy("https://accounts.google.com/o/oauth2/auth?test=1");
+if (ui.notice !== "The browser did not copy the link. Copy the link of the button.") throw new Error("bad copy notice: " + ui.notice);
+
+await openProject("bad_dir");
+if (ui.notice !== "bad_dir is not a folder") throw new Error("bad open notice: " + ui.notice);
+
+startAI(store.state.items[0]);
+const view = aiScreen();
+if (view.key !== "signin") throw new Error("expected signin card, got: " + view.key);
+
+// Whitespace-only reviewer name keeps nameField visible; whitespace wish yields empty reason
+const {{ move, youScreen }} = await import("{static_dir}/you.js");
+const readyDraft = {{
+  id: "d1", status: "ready", created: "2026-12-28T00:00:00Z", summary: "ok",
+  look_closely_at: [], before_release: [], checks: [{{ name: "It is valid Python", passed: true, detail: "ok" }}],
+  attempts: 1, failures: [], source: "test", after_sha256: "abc", steps: [], written_by: "test", diff: "", also: [],
+}};
+store.state.can_draft = true;
+store.state.jobs = {{}};
+store.state.items[0].draft = readyDraft;
+ui.name = "   ";
+move(readyDraft, 1);
+if (!JSON.stringify(youScreen()).includes('"reviewer"')) throw new Error("expected nameField for whitespace name");
+let rejectBody = null;
+globalThis.fetch = async (url, opts) => {{
+  if (url === "/api/reject") rejectBody = JSON.parse(opts.body);
+  return {{ ok: true, status: 200, json: async () => structuredClone(store.state) }};
+}};
+ui.wish = {{ point: "Check hkdf", text: "   " }};
+await youScreen().kids.find((k) => k.tag === "form").props.onsubmit({{ preventDefault() {{}}, submitter: {{ name: "only" }} }});
+if (!rejectBody || rejectBody.reason !== "") throw new Error("expected empty reason for whitespace wish");
+
+// An older in-flight poll must not clear a newer poll timer.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const timers = new Map();
+let nextTimer = 0;
+globalThis.setTimeout = (callback) => {{
+  const id = ++nextTimer;
+  timers.set(id, callback);
+  return id;
+}};
+globalThis.clearTimeout = (id) => timers.delete(id);
+state.jobs["bank/kyc.py"] = {{ running: true, message: "", error: "", steps: [] }};
+let resolveOldPoll;
+globalThis.fetch = async (url) => {{
+  if (url === "/api/jobs") return new Promise((resolve) => {{ resolveOldPoll = resolve; }});
+  return {{ ok: true, status: 200, json: async () => structuredClone(state) }};
+}};
+await refresh();
+const [oldId] = timers.keys();
+const oldCallback = timers.get(oldId);
+timers.delete(oldId);
+const oldPoll = oldCallback();
+await refresh();
+const beforeOldResponse = timers.size;
+resolveOldPoll({{ ok: true, status: 200, json: async () => structuredClone(state) }});
+await oldPoll;
+let releaseAttempt;
+const pendingAttempt = attempt("probe", () => new Promise((resolve) => {{ releaseAttempt = resolve; }}));
+await Promise.resolve();
+if (timers.size !== beforeOldResponse) throw new Error("stale poll cleared the newer timer");
+releaseAttempt();
+await pendingAttempt;
+timers.clear();
+globalThis.setTimeout = realSetTimeout;
+globalThis.clearTimeout = realClearTimeout;
+"""
+    res = subprocess.run([node, "--input-type=module"], input=script, capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_web_origin_validation_and_approve_blocked_while_draft_running(project, monkeypatch):
+    import threading
+
+    app = web.create_app()
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    for bad_origin in ("http://127.0.0.1?@evil.com", "data://127.0.0.1/foo", "http://user@127.0.0.1", "https://127.0.0.1/path"):
+        assert client.post("/api/open", json={"target": ""}, headers={**headers, "Origin": bad_origin}).status_code == 403
+    assert client.post("/api/open", json={"target": ""}, headers={**headers, "Referer": "http://127.0.0.1:8420/#you"}).status_code == 202
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_ask(q):
+        if q.tier == "fast":
+            return {"files": []}
+        entered.set()
+        release.wait(timeout=5.0)
+        return reply(PQC_VAULT)
+
+    st = ai.AIStatus("antigravity", "Antigravity", True, True)
+    monkeypatch.setattr(ai, "resolve", lambda name="auto": (st, "test", slow_ask))
+    monkeypatch.setattr(ai, "providers", lambda mode="auto": {"antigravity": st, "claude": st})
+
+    app2 = web.create_app(str(project.root), ai="auto")
+    app2.config["OPEN"](str(project.root))
+    c2 = app2.test_client()
+    h2 = {"X-Pqshift-Token": app2.config["TOKEN"]}
+    for _ in range(200):
+        if not c2.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.02)
+
+    site = scanner.scan(project)[0]
+    draft1 = drafter.write_draft(project, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    rec1 = review.Reviews(project).save(site, RSA_VAULT, draft1)
+
+    assert c2.post("/api/draft", json={"path": "app/vault.py"}, headers=h2).status_code == 202
+    assert entered.wait(timeout=5.0)
+    try:
+        res = c2.post("/api/approve", json={"draft": rec1["id"], "reviewer": "Priya", "sha256": rec1["after_sha256"]}, headers=h2)
+        assert res.status_code == 409 and "already writes" in res.get_json()["error"]
+    finally:
+        release.set()
+        for _ in range(200):
+            if not c2.get("/api/jobs").get_json()["jobs"]["app/vault.py"]["running"]:
+                break
+            time.sleep(0.02)

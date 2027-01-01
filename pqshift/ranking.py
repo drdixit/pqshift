@@ -57,11 +57,11 @@ def _time_part(site: Site, asset: Asset, policy: Policy, year: int) -> Part:
     share = min(1.0, max(0.0, (gap + 10) / 20))
     if site.harvestable:
         points = round(35 * share)
-        action = "Copies taken today could be read once RSA and ECC break"
+        action = "Copies taken today could be read when RSA and ECC break"
     else:
         # A signature can't be forged until the computer exists, so there is less urgency.
         points = round(20 * share)
-        action = "Signatures could be forged once RSA and ECC break, not before"
+        action = "Signatures could be forged when RSA and ECC break, not before"
     if gap > 0:
         when = f"Protection is needed until {needed_until}, {gap} years past the {policy.quantum_year} estimate"
     else:
@@ -82,7 +82,7 @@ def score(site: Site, asset: Asset, policy: Policy, year: int | None = None) -> 
             Part("Sensitivity", SENSITIVITY[asset.sensitivity], 40, f"{asset.sensitivity.capitalize()}. {known}."),
             _time_part(site, asset, policy, year),
             Part("Reach", EXPOSURE[asset.exposure], 15, f"{EXPOSURE_TEXT[asset.exposure]}."),
-            Part("Weakness", SEVERITY[worst], 10, f"The worst finding here is rated {worst}."),
+            Part("Weakness", SEVERITY[worst], 10, f"The worst problem here is rated {worst}."),
         ),
     )
 

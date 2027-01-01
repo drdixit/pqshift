@@ -71,9 +71,13 @@ class Trail:
         """End the running step and start the next one with this key."""
         with self._lock:
             self._end(OK)
-            step = next((step for step in self._steps if step["key"] == key and step["state"] == WAIT), None)
+            latest_attempt = self._steps[-1]["attempt"] if self._steps else 1
+            step = next(
+                (step for step in self._steps if step["key"] == key and step["state"] == WAIT and step["attempt"] == latest_attempt),
+                None,
+            ) or next((step for step in self._steps if step["key"] == key and step["state"] == WAIT), None)
             if step is None:
-                self.expect(key)
+                self.expect(key, attempt=latest_attempt)
                 step = self._steps[-1]
             step.update(state=LIVE, since=time.monotonic(), detail=detail)
             self.version += 1

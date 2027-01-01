@@ -209,6 +209,8 @@ Build files, which only build_edits can change:
 
 def becomes(site: Site, policy: Policy) -> list[str]:
     """The algorithms this file should move to, for showing next to the ones it has."""
+    if site.connection:
+        return ["X25519MLKEM768"]
     wanted = [policy.encryption] if site.harvestable else []
     if "signature" in site.roles:
         wanted.append(policy.signatures)
@@ -216,6 +218,8 @@ def becomes(site: Site, policy: Policy) -> list[str]:
 
 
 def _approved(site: Site, policy: Policy) -> str:
+    if site.connection:
+        return "X25519MLKEM768 for TLS key exchange"
     wanted = [policy.encryption + " with AES-256-GCM or HKDF"] if site.harvestable else []
     if "signature" in site.roles:
         wanted.append(policy.signatures)

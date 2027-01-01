@@ -175,3 +175,28 @@ def test_claude_code_names_the_model_that_wrote_the_answer(fake_claude):
     # An alias such as "opus" isn't in the report, so take the model that wrote the most
     assert claude._model_used(usage, "opus") == "claude-opus-5-6"
     assert claude._model_used(None, "claude-opus-5-6") == ""  # never guess
+
+
+def test_claude_code_windows_cmd_shim_preserves_multiline_system_prompt(tmp_path, monkeypatch):
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows .cmd shim test")
+    args_file = tmp_path / "args.json"
+    helper = tmp_path / "fake_claude.py"
+    helper.write_text(
+        "import json, sys\n"
+        f"open({str(args_file)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
+        "sys.stdin.read()\n"
+        'print(json.dumps({"type": "result", "is_error": False, "structured_output": {"code": "x = 1", "build_edits": [], "summary": "s", "look_closely_at": [], "before_release": []}}))\n',
+        encoding="utf-8",
+    )
+    shim = tmp_path / "claude.cmd"
+    shim.write_text(f'@echo off\r\n"{sys.executable}" "{helper}" %*\r\n', encoding="utf-8")
+    monkeypatch.setattr(claude.target, "which", lambda name: str(shim) if name == "claude" else None)
+
+    out = claude.ask_claude_code(claude.Question("Line 1\nLine 2", "prompt", drafter.SCHEMA))
+    assert out["code"] == "x = 1"
+    received = json.loads(args_file.read_text(encoding="utf-8"))
+    assert "--json-schema" in received
+    assert "--output-format" in received

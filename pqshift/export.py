@@ -21,6 +21,24 @@ _ROLE_TO_PRIMITIVE = {
     rules.AGREES: "key-agree",
     rules.SIGNS: "signature",
 }
+_CATEGORY_TO_PRIMITIVE = {
+    "kem": "pke",
+    "key-exchange": "key-agree",
+    "signature": "signature",
+    "certificate": "signature",
+}
+_ALGO_PRIMITIVE = {
+    "Ed25519": "signature",
+    "Ed448": "signature",
+    "DSA": "signature",
+    "ECDSA": "signature",
+    "Classical signature": "signature",
+    "X25519": "key-agree",
+    "X448": "key-agree",
+    "Diffie-Hellman": "key-agree",
+    "ECDH": "key-agree",
+    "TLS key exchange": "key-agree",
+}
 _SEVERITY_TO_LEVEL = {
     "critical": "error",
     "high": "error",
@@ -48,6 +66,21 @@ def _primitive(roles: list[str]) -> str:
     return "other"
 
 
+def _algo_primitive(site: Site, algo: str) -> str:
+    if algo in _ALGO_PRIMITIVE:
+        return _ALGO_PRIMITIVE[algo]
+    upper = algo.upper()
+    if upper.startswith("ML-KEM"):
+        return "pke"
+    if upper.startswith("ML-DSA"):
+        return "signature"
+    matched = [f for f in site.findings if f.algorithm == algo and f.category in _CATEGORY_TO_PRIMITIVE]
+    specific = [f for f in matched if f.rule == "pqshift-padding-or-curve-use" or not rules.AMBIGUOUS.search(f.rule)]
+    for f in (specific or matched):
+        return _CATEGORY_TO_PRIMITIVE[f.category]
+    return _primitive(site.roles)
+
+
 def to_cyclonedx(space: Workspace, timestamp: str | None = None) -> dict:
     """Build a deterministic CycloneDX 1.6 CBOM document from the workspace scan."""
     tool = {"type": "application", "name": "pqshift", "version": _TOOL_VERSION}
@@ -62,7 +95,6 @@ def to_cyclonedx(space: Workspace, timestamp: str | None = None) -> dict:
     for item in sorted(space.ranked, key=lambda r: (r.site.path, -r.score)):
         site = item.site
         band = "Upgraded" if site.legacy_only else item.band
-        primitive = _primitive(site.roles)
         occurrences = []
         for finding in sorted(site.findings, key=lambda f: (f.file, f.line, f.rule)):
             occ: dict = {"location": finding.file, "line": max(1, finding.line)}
@@ -71,6 +103,7 @@ def to_cyclonedx(space: Workspace, timestamp: str | None = None) -> dict:
             occurrences.append(occ)
 
         for algo in sorted(site.algorithms):
+            primitive = _algo_primitive(site, algo)
             component: dict = {
                 "type": "cryptographic-asset",
                 "bom-ref": f"{site.path}:{algo}",

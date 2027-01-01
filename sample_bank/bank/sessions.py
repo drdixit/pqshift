@@ -51,6 +51,8 @@ class SessionTokens:
                 unb64(signature), f"{header}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256()
             )
             body = json.loads(unb64(claims))
+            if not isinstance(body, dict) or not isinstance(body.get("sub"), str) or type(body.get("exp")) not in (int, float):
+                return None
+            return body["sub"] if body["exp"] > (time.time() if now is None else now) else None
         except (InvalidSignature, KeyError, ValueError, TypeError):
             return None
-        return body["sub"] if body["exp"] > (time.time() if now is None else now) else None

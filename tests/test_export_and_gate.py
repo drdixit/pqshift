@@ -102,3 +102,24 @@ def test_scan_fail_on_gate_exit_codes(tmp_path, capsys):
 
     # Errors still return exit code 1.
     assert cli.main(["scan", str(tmp_path / "missing"), "--ai", "off", "--fail-on", "plan"]) == 1
+
+
+def test_cyclonedx_labels_mixed_role_algorithms_individually(tmp_path):
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "mixed.py").write_text(
+        "from cryptography.hazmat.primitives import hashes\n"
+        "from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa\n"
+        "def seal_and_sign(pub, sk, data):\n"
+        "    ct = pub.encrypt(data, padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), None))\n"
+        "    sig = sk.sign(ct)\n"
+        "    return ct, sig\n"
+        "def make_keys():\n"
+        "    return rsa.generate_private_key(65537, 2048), ed25519.Ed25519PrivateKey.generate()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pqshift.toml").write_text('[project]\nsource = ["app"]\n', encoding="utf-8")
+    cdx = export.to_cyclonedx(Workspace(str(tmp_path), ai="off"))
+    _validate_cyclonedx(cdx)
+    primitives = {c["name"]: c["cryptoProperties"]["algorithmProperties"]["primitive"] for c in cdx["components"]}
+    assert primitives["RSA"] == "pke"
+    assert primitives["Ed25519"] == "signature"

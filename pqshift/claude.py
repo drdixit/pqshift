@@ -5,12 +5,16 @@ Claude only returns text in a fixed shape. It has no tools, so it can't read or 
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
+from pqshift import target
 from pqshift.ai import AIError, AIStatus, Ask, Question, Reply, choose as _choose
 
 
@@ -23,9 +27,29 @@ def _model_for(question: Question) -> str:
     return question.model or DEFAULT_MODELS.get(question.tier, "claude-opus-5-6")
 
 
+_NPM_SHIM_JS = re.compile(r'%dp0%\\([^"\r\n]+\.(?:js|mjs|cjs))', re.I)
+
+
+def _cli_command(exe: str, *subargs: str) -> list[str]:
+    """Launch Claude CLI safely on Windows when resolved to an npm .cmd/.bat shim."""
+    if sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat")):
+        try:
+            text = Path(exe).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        if match := _NPM_SHIM_JS.search(text):
+            script = Path(exe).parent / match.group(1).replace("\\", os.sep)
+            node = target.which("node")
+            if node and script.is_file():
+                return [node, str(script), *subargs]
+        safe_args = [re.sub(r"[\r\n]+", " ", arg) for arg in subargs]
+        return ["cmd.exe", "/d", "/c", exe, *safe_args]
+    return [exe, *subargs]
+
+
 def probe() -> AIStatus:
     """Detect whether Claude Code is installed and signed in."""
-    exe = shutil.which("claude")
+    exe = target.which("claude")
     if not exe:
         return AIStatus(
             "claude-code", "Claude Code", False, False,
@@ -33,7 +57,7 @@ def probe() -> AIStatus:
         )
     try:
         result = subprocess.run(
-            [exe, "auth", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            _cli_command(exe, "auth", "status"), capture_output=True, text=True, encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL, timeout=30,
         )
     except subprocess.TimeoutExpired:
@@ -151,13 +175,15 @@ def _follow(line: str, question: Question) -> dict | None:
 
 def ask_claude_code(question: Question) -> dict:
     """Use the Claude Code CLI and its existing login, with every tool turned off."""
-    command = [
-        shutil.which("claude") or "claude", "-p", "--model", _model_for(question), "--effort", question.effort,
+    from pqshift import antigravity
+
+    command = _cli_command(
+        target.which("claude") or "claude", "-p", "--model", _model_for(question), "--effort", question.effort,
         "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
         "--no-session-persistence", "--system-prompt", question.system,
         "--settings", '{"showThinkingSummaries": true}',
         "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--json-schema", json.dumps(question.schema),
-    ]
+    )
     reply, said, late = None, "", threading.Event()
     # An empty folder, so the CLI can't pick up project instructions from the scanned code.
     with tempfile.TemporaryDirectory(prefix="pqshift-ai-", ignore_cleanup_errors=True) as folder:
@@ -169,13 +195,22 @@ def ask_claude_code(question: Question) -> dict:
                 running = subprocess.Popen(
                     command, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                     text=True, encoding="utf-8", errors="replace",
+                    **(dict(start_new_session=True) if sys.platform != "win32" else {}),
                 )
         except OSError as error:
             raise ClaudeError(f"The Claude CLI did not start. {error}") from error
 
         def stop() -> None:
             late.set()
-            running.kill()
+            if hasattr(running, "pid"):
+                antigravity._kill_process_tree(running)
+            else:
+                running.kill()
+            try:
+                if running.stdout:
+                    running.stdout.close()
+            except OSError:
+                pass
 
         def send() -> None:
             try:
@@ -186,7 +221,8 @@ def ask_claude_code(question: Question) -> dict:
 
         timer = threading.Timer(ANSWER_LIMIT, stop)
         timer.start()
-        threading.Thread(target=send, daemon=True).start()
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
         try:
             with running.stdout:
                 for line in running.stdout:
@@ -195,11 +231,21 @@ def ask_claude_code(question: Question) -> dict:
                     elif not line.startswith("{"):
                         said = (said + line)[-500:]
             running.wait()
+        except ValueError:
+            pass  # stdout closed on timeout
         finally:
             timer.cancel()
             if running.poll() is None:
-                running.kill()
-                running.wait()
+                if hasattr(running, "pid"):
+                    antigravity._kill_process_tree(running)
+                    try:
+                        running.wait(timeout=2)
+                    except Exception:
+                        pass
+                else:
+                    running.kill()
+                    running.wait()
+            sender.join(timeout=1.0)
         with open(errors, encoding="utf-8", errors="replace") as stderr:
             said = stderr.read().strip()[-500:] or said.strip()
     if reply is None and late.is_set():
@@ -208,6 +254,8 @@ def ask_claude_code(question: Question) -> dict:
         raise ClaudeError(f"The Claude CLI sent an error. {said or f'exit code {running.returncode}'}")
     if reply.get("is_error") or "structured_output" not in reply:
         raise ClaudeError(f"The Claude CLI sent an error. {reply.get('result') or reply.get('subtype')}")
+    if not isinstance(reply.get("structured_output"), dict):
+        raise ClaudeError("The answer from Claude is not valid JSON.")
     return Reply(reply["structured_output"], _model_used(reply.get("modelUsage"), _model_for(question)), effort=question.effort)
 
 

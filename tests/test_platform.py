@@ -73,6 +73,7 @@ def test_go_mod_and_summarise():
 
 def test_platform_node_ranges_cargo_lock_and_compose_defaults():
     assert platform.read_file("package.json", '{"engines": {"node": "22 || 24"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": "22.x || 24.x"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
     assert platform.read_file("package.json", '{"engines": {"node": ">=22.20"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK
     assert platform.read_file(".nvmrc", "22\n")[0].verdict == platform.CHECK
 
@@ -81,3 +82,13 @@ def test_platform_node_ranges_cargo_lock_and_compose_defaults():
 
     compose = "services:\n  api:\n    image: ${API_IMAGE:-node:20-alpine}\n"
     assert platform.read_file("compose.yaml", compose)[0].verdict == platform.OLD
+
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.0 <24.5.0"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.0 <24"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.0 <23.0.0"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK
+    assert platform.read_file("package.json", '{"engines": {"node": "20 - 24"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": "~22"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": "~22.20"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.1 <22.20.3"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=25 >=20"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=20 >=25"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK

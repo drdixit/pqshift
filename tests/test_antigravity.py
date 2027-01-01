@@ -342,6 +342,7 @@ def test_cli_login_and_web_ai_login_endpoints(tmp_path, monkeypatch, capsys):
     assert cli.main(["login"]) == 0
     assert "dev@bank.example" in capsys.readouterr().out
 
+
     # Test Workspace.refresh_ai() transitions from unauthenticated to authenticated
     monkeypatch.setenv("FAKE_ACP_MODE", "unauthenticated")
     (tmp_path / "vault.py").write_text("from cryptography.hazmat.primitives.asymmetric import rsa\n")
@@ -377,6 +378,26 @@ def test_cli_login_and_web_ai_login_endpoints(tmp_path, monkeypatch, capsys):
         time.sleep(0.05)
     final_ai = client.get("/api/state").get_json()["ai"]
     assert final_ai["logged_in"] and final_ai["login_error"] == ""
+
+
+def test_synchronous_login_timeouts_use_startup_error_handling(monkeypatch):
+    session = antigravity.LoginSession("agy", no_browser=True)
+    monkeypatch.setattr(antigravity, "_launch_args", lambda *args: ("agy", []))
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("process creation timed out")
+
+    monkeypatch.setattr(antigravity.subprocess, "Popen", timeout)
+    session.start()
+    assert session.snapshot()["phase"] == "error"
+    assert session not in antigravity._active_sessions
+    with pytest.raises(ai.AuthRequiredError, match="did not start"):
+        session.wait()
+
+    monkeypatch.setattr(antigravity, "find_agy", lambda: "agy")
+    monkeypatch.setattr(antigravity.subprocess, "run", timeout)
+    with pytest.raises(ai.AIError, match="did not start"):
+        antigravity.login()
 
 
 def test_antigravity_install_and_t3_discovery(tmp_path, monkeypatch):

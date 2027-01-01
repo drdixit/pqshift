@@ -36,7 +36,7 @@ def headline(ranked: list[Ranked], report: Report) -> str:
     if not todo:
         if report.waiting:
             return "You cannot change these files now. Other companies must change first."
-        return "The scan found no old encryption. The code does not use RSA or ECC, and the version files show no connection without protection."
+        return "The scan found no old encryption. The code has no RSA or ECC, and no unprotected connections."
     if not code:
         return "The code does not use RSA or ECC. Only the connections to other systems must change."
     bands = Counter(r.band for r in todo)
@@ -55,14 +55,14 @@ def write(
     ms = milestones.evaluate(project, ranked, approved_paths=approved_paths, today=today)
     out = [
         f"# Post-quantum upgrade plan for {project.name}", "",
-        f"{date.today():%d %B %Y}. pqshift read {report.files:,} files in {report.seconds:.0f} seconds. {headline(ranked, report)}", "",
+        f"{today or date.today():%d %B %Y}. pqshift read {report.files:,} files in {report.seconds:.0f} seconds. {headline(ranked, report)}", "",
     ]
     if note:
         out += [_plain(note), ""]
     out += [
         "## Proposed RBI milestones (not final rules)",
         "",
-        ms["notice"] + ' Priority covers the "Fix now" band; wider adoption covers all other items.',
+        ms["notice"] + " Priority covers the top-urgency band. Wider adoption covers all other items.",
         "",
         "| Milestone | Scope | Deadline | Total | Upgraded | Remaining | Days left | Status |",
         "|---|---|---|---|---|---|---|---|",
@@ -87,7 +87,7 @@ def write(
             out += [f"### {_code(item.site.path)}", "", f"Line {first.line}: {_plain(first.message)}", ""]
             out += [f"- {part.label}, {part.points} of {part.out_of}: {_plain(part.reason)}" for part in item.parts] + [""]
     if report.waiting:
-        out += ["## Waiting for others", "", "You can't finish these alone. Ask each party for its date.", ""]
+        out += ["## Waiting for others", "", "You cannot finish these alone. Ask each party for its date.", ""]
         for reason, paths in groups(report.waiting):
             shown = ", ".join(_code(p) for p in paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
             out.append(f"- {_plain(reason)} {len(paths)} {'file' if len(paths) == 1 else 'files'}: {shown}")
@@ -106,7 +106,12 @@ def write(
         first = report.other[0]
         aside.append(f"- {len(report.other)} other security problems have nothing to do with quantum computers. The first is {_code(first.file)}, line {first.line}: {_plain(first.message)}")
     if report.libraries:
-        names = sorted({f.snippet.split("@")[0].split(" ")[0].strip('"') or f.algorithm for f in report.libraries})
+        names = set()
+        for f in report.libraries:
+            token = f.snippet.strip('"').split(" ")[0]
+            pkg = token.rsplit("@", 1)[0] if "@" in token.lstrip("@") else token
+            names.add(pkg or f.algorithm)
+        names = sorted(names)
         aside.append(f"- {len(names)} {'library contains' if len(names) == 1 else 'libraries contain'} classical crypto the code may not use: {', '.join(_code(n) for n in names[:12])}.")
     if aside:
         out += ["## Also seen", "", *aside, ""]

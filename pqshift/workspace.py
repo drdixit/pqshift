@@ -88,7 +88,7 @@ class Workspace:
             return {
                 path
                 for path, record in self.reviews.latest_by_path().items()
-                if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration"
+                if self.reviews.is_applied(record)
             }
 
     def milestones(self, today: date | None = None) -> dict:

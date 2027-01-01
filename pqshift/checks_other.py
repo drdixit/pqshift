@@ -14,25 +14,43 @@ import xml.etree.ElementTree as ElementTree
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
-from pqshift import codeview, languages, platform, rules
+from pqshift import codeview, languages, platform, rules, target
 from pqshift.checks import Check, Edit, scan_text
 from pqshift.scanner import ScanError, Site
 
 STRIP = re.compile(
-    r'r(#*)"[\s\S]*?"\1|@"(?:""|[^"])*"|"""[\s\S]*?"""|/\*[\s\S]*?\*/|//[^\n]*|'
+    r'r(#*)"[\s\S]*?"\1|R"([^()\s\\]{0,16})\([\s\S]*?\)\2"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|/\*[\s\S]*?\*/|//[^\n]*|'
     r'(?<![\w$&])#(?!include|\[|!|define|if|end|el)[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`'
 )
 COMMENTS = re.compile(r"/\*.*?\*/|(?<!:)//[^\n]*|<!--.*?-->|(?:^|\s+)#(?!include|\[|!)[^\n]*", re.S | re.M)
 _STRING_OR_COMMENT = re.compile(
-    r'("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(r(#*)"[\s\S]*?"\2|R"([^()\s\\]{0,16})\([\s\S]*?\)\3"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
     r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#(?!include|\[|!|define|if|end|el)[^\n]*)',
     re.M,
 )
+_STRING_OR_COMMENT_HASH_ALL = re.compile(
+    r'(r(#*)"[\s\S]*?"\2|R"([^()\s\\]{0,16})\([\s\S]*?\)\3"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#[^\n]*)',
+    re.M,
+)
+_STRING_OR_COMMENT_NO_HASH = re.compile(
+    r'(r(#*)"[\s\S]*?"\2|R"([^()\s\\]{0,16})\([\s\S]*?\)\3"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*"|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*)#![^\n]*)',
+    re.M,
+)
+_DIRECTIVE_LANGUAGES = (languages.C, languages.RUST, languages.CSHARP)
 
 
-def _strip_comments(text: str) -> str:
+def _strip_comments(text: str, path: str = "") -> str:
     """Remove comments while keeping string literals and line numbers intact."""
-    return _STRING_OR_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
+    language = languages.of(path)
+    if language in _DIRECTIVE_LANGUAGES:
+        pattern = _STRING_OR_COMMENT
+    elif language is languages.NODE:
+        pattern = _STRING_OR_COMMENT_NO_HASH
+    else:
+        pattern = _STRING_OR_COMMENT_HASH_ALL
+    return pattern.sub(lambda m: m[1] if m[1] is not None else "\n" * m[4].count("\n"), text)
 WEAKER = re.compile(r"ML[-_]?KEM[-_]?512|ML[-_]?DSA[-_]?44", re.I)
 KEM, DSA = re.compile(r"ML[-_]?KEM", re.I), re.compile(r"ML[-_]?DSA", re.I)
 # Things code that only reads old records has no reason to do.
@@ -42,11 +60,17 @@ CREATES = re.compile(
     r"RSA_public_encrypt|RSA_generate_key_ex|RSA\.Create|ECDsa\.Create|ECDSA_do_sign|SecKeyCreateRandomKey|SecKeyCreateSignature|subtle\.generateKey|SigningKey::random|generate_key)\s*[(,)]"
 )
 CRYPTO_LIBRARY = re.compile(
-    r"bouncycastle|bcprov|bcpkix|bcutil|bcpg|@noble/|liboqs|\bcryptography\b|circl|ml-?_?kem|ml-?_?dsa|aws-lc|hkdf|aes-gcm|\bsha2\b|\bpq-?_?crypto|"
-    r"openssl|swift-crypto|rustls|golang\.org/x/crypto|\"engines\"|\"node\"\s*:\s*\"[\d.>=^~<| ]+\"", re.I,
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"bouncycastle|bcprov(?:-[\w.-]+)?|bcpkix(?:-[\w.-]+)?|bcutil(?:-[\w.-]+)?|bcpg(?:-[\w.-]+)?|"
+    r"@noble/(?:post-quantum|hashes|ciphers|curves)|liboqs(?:-[\w.-]+)?|cryptography|circl|"
+    r"ml-?_?kem(?:[-_]?(?:512|768|1024))?|ml-?_?dsa(?:[-_]?(?:44|65|87))?|aws-lc(?:-rs|-fips-sys)?|"
+    r"hkdf|aes-gcm|sha2|pq-?_?crypto|openssl|swift-crypto|rustls|golang\.org/x/crypto|\"engines\""
+    r")(?![A-Za-z0-9_-])|\"node\"\s*:\s*\"[\d.>=^~<| *x-]+\"",
+    re.I,
 )
+_SAFE_NODE_ENGINES = re.compile(r'"node"\s*:\s*"[\d.>=^~<| *x-]+"', re.I)
 BUILD_UNSAFE = re.compile(
-    r"\b(?:curl|wget)\b|(?:https?|ftp)://|git\+|ssh://|\bfile:|(?:github|gitlab|bitbucket):|\$\(|[|;&`]|\bpath\s*="
+    r"\b(?:curl|wget)\b|(?:https?|ftp)://|git\+|ssh://|\bfile:|(?:github|gitlab|bitbucket):|\bnpm:(?!\s*\")|\$\(|[|;&`]|\bpath\s*="
     r"|\"(?:(?:pre|post)\w+|install|prepare|prepack|prepublish\w*)\"\s*:",
     re.I,
 )
@@ -60,7 +84,7 @@ def _run(command: list[str], folder: str) -> tuple[int, str]:
 
 def _parser(language: languages.Language, suffix: str, text: str) -> tuple[str, list[str], str] | None:
     """A tool that parses a file without running it: (file name, command, what it proves)."""
-    if language is languages.NODE and shutil.which("node"):
+    if language is languages.NODE and target.which("node"):
         if suffix in (".ts", ".mts", ".cts"):
             script = (
                 "const m=require('module'),fs=require('fs');"
@@ -71,15 +95,15 @@ def _parser(language: languages.Language, suffix: str, text: str) -> tuple[str, 
         if suffix != ".tsx" and suffix != ".jsx":
             name = "draft.mjs" if re.search(r"^\s*(?:import|export)\b", text, re.M) else "draft.cjs"
             return name, ["node", "--check", name], "Node.js parsed it."
-    if language is languages.GO and shutil.which("gofmt"):
+    if language is languages.GO and target.which("gofmt"):
         return "draft.go", ["gofmt", "-e", "-l", "draft.go"], "gofmt parsed it."
-    if language is languages.JAVA and shutil.which("javac"):
+    if language is languages.JAVA and target.which("javac"):
         return "Draft.java", ["javac", "-proc:none", "-XDshould-stop.ifNoError=PARSE", "-XDshould-stop.ifError=PARSE", "Draft.java"], "The Java compiler parsed it."
-    if language is languages.RUST and shutil.which("rustfmt"):
+    if language is languages.RUST and target.which("rustfmt"):
         return "draft.rs", ["rustfmt", "--edition", "2021", "--emit", "stdout", "draft.rs"], "rustfmt parsed it."
-    if language is languages.PHP and shutil.which("php"):
+    if language is languages.PHP and target.which("php"):
         return "draft.php", ["php", "-l", "draft.php"], "PHP parsed it."
-    if language is languages.RUBY and shutil.which("ruby"):
+    if language is languages.RUBY and target.which("ruby"):
         return "draft.rb", ["ruby", "-c", "draft.rb"], "Ruby parsed it."
     return None
 
@@ -124,13 +148,13 @@ def check_syntax(path: str, before: str, after: str) -> Check:
             file, command, proof = tool
             (Path(folder) / file).write_bytes(after.encode("utf-8"))
             try:
-                code, output = _run([shutil.which(command[0]) or command[0], *command[1:]], folder)
+                code, output = _run([target.which(command[0]) or command[0], *command[1:]], folder)
                 if not (language is languages.NODE and suffix in (".ts", ".mts", ".cts") and code == 42):
                     return Check(name, code == 0, proof if code == 0 else output[-1500:])
             except (OSError, subprocess.TimeoutExpired):
                 pass
     if _unbalanced(after) > _unbalanced(before):
-        return Check(name, False, "The brackets don't match up.")
+        return Check(name, False, "The brackets do not match.")
     return Check(name, True, "The brackets match. It has not been compiled, so compile it before release.")
 
 
@@ -177,8 +201,8 @@ def check_safe(path: str, before: str, after: str) -> Check:
     pattern = languages.of(path).risky
     if not pattern:
         return Check(name, True, "Nothing to compare.")
-    clean_before = _strip_comments(before)
-    clean_after = _strip_comments(after)
+    clean_before = _strip_comments(before, path)
+    clean_after = _strip_comments(after, path)
     known = Counter(" ".join(m[0].split()) for m in re.finditer(pattern, clean_before, re.M))
     added = []
     for match in re.finditer(pattern, clean_after, re.M):
@@ -195,7 +219,7 @@ def check_safe(path: str, before: str, after: str) -> Check:
 def check_replacement(site: Site, after: str) -> Check:
     """The approved algorithms must be in real code, and old ones may only read old records."""
     name = REPLACED
-    code = _strip_comments(after)
+    code = _strip_comments(after, site.path)
     problems = []
     if site.harvestable and not KEM.search(code):
         problems.append("the code never uses ML-KEM")
@@ -240,9 +264,61 @@ def check_setting(site: Site, before: str, after: str) -> Check:
         return Check(name, False, "; ".join(f"line {f.line}: {f.message}" for f in left[:4]))
     if runtime_ok:
         return Check(name, True, runtime_ok)
-    if rules.PQC_NAME.search(_strip_comments(after)) and not rules.PQC_NAME.search(_strip_comments(before)):
+    if rules.PQC_NAME.search(_strip_comments(after, site.path)) and not rules.PQC_NAME.search(_strip_comments(before, site.path)):
         return Check(name, True, "It now names a post-quantum algorithm.")
     return Check(name, True, "No findings left in this file.")
+
+
+_PKG_ALLOWED_TOP = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "engines"}
+_PKG_DEP_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+_PKG_UNSAFE_SPEC = re.compile(r"^(?:npm|file|git\+[\w-]+|git|https?|ftp|ssh|github|gitlab|bitbucket|workspace):|/|\$\(|[|;&`#]", re.I)
+_PKG_SAFE_ENGINES = re.compile(r"^[\d.>=^~<| *x-]+$")
+
+
+def _check_package_json_edit(edit: Edit) -> list[str]:
+    try:
+        old_data = json.loads(edit.before) if edit.before.strip() else {}
+        new_data = json.loads(edit.after)
+    except ValueError as error:
+        return [f"{edit.path} is not valid JSON: {error}"]
+    if not isinstance(old_data, dict) or not isinstance(new_data, dict):
+        return [f"{edit.path} must contain a JSON object"]
+    problems: list[str] = []
+    for key in set(old_data) | set(new_data):
+        if old_data.get(key) == new_data.get(key):
+            continue
+        if key not in _PKG_ALLOWED_TOP:
+            problems.append(f"{edit.path} modifies disallowed section {key!r}")
+    engines = new_data.get("engines")
+    if engines != old_data.get("engines"):
+        if engines is None:
+            problems.append(f"{edit.path} removes engines constraint")
+        elif not isinstance(engines, dict):
+            problems.append(f"{edit.path} has invalid engines block")
+        else:
+            for k, v in engines.items():
+                if k not in ("node", "npm", "yarn", "pnpm") or not isinstance(v, str) or not _PKG_SAFE_ENGINES.match(v):
+                    problems.append(f"{edit.path} has unsafe engine constraint {k!r}")
+    for section in _PKG_DEP_KEYS:
+        old_deps = old_data.get(section) or {}
+        new_deps = new_data.get(section)
+        if new_deps is None:
+            continue
+        if not isinstance(old_deps, dict) or not isinstance(new_deps, dict):
+            problems.append(f"{edit.path} has invalid {section}")
+            continue
+        for pkg, spec in new_deps.items():
+            if old_deps.get(pkg) == spec:
+                continue
+            if not isinstance(pkg, str) or not isinstance(spec, str):
+                problems.append(f"{edit.path} has non-string dependency {pkg!r}")
+                continue
+            if pkg not in old_deps and not CRYPTO_LIBRARY.search(json.dumps(pkg)):
+                problems.append(f"{edit.path} gains `{pkg}: {spec}`")
+                continue
+            if _PKG_UNSAFE_SPEC.search(spec.strip()):
+                problems.append(f"{edit.path} has unsafe version specifier for {pkg!r}")
+    return problems
 
 
 def check_build_files(edits: list[Edit]) -> Check:
@@ -254,13 +330,17 @@ def check_build_files(edits: list[Edit]) -> Check:
 
     problems = []
     for edit in edits:
+        if PurePosixPath(edit.path).name.lower() == "package.json":
+            problems.extend(_check_package_json_edit(edit))
+            continue
         old = [line.strip() for line in edit.before.splitlines()]
         shapes = {shape(line) for line in old}
         for line in (line.strip() for line in edit.after.splitlines()):
             if line in old:
                 continue
-            no_comment = _strip_comments(line).strip()
-            new_unsafe = bool(BUILD_UNSAFE.search(no_comment))
+            no_comment = _strip_comments(line, edit.path).strip()
+            unsafe_target = _SAFE_NODE_ENGINES.sub("", no_comment)
+            new_unsafe = bool(BUILD_UNSAFE.search(unsafe_target))
             if not new_unsafe and (LAYOUT.match(line) or CRYPTO_LIBRARY.search(no_comment) or shape(line) in shapes):
                 continue
             problems.append(f"{edit.path} gains `{line[:100]}`")

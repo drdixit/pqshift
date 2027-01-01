@@ -19,9 +19,13 @@ FAIL_ON_BANDS = {
 }
 
 
+_WEB_FLAGS = ("--host", "--port", "--no-browser", "--ai", "--model")
+
+
 def _looks_like_target(arg: str) -> bool:
     return (
-        arg.startswith("-")
+        arg in _WEB_FLAGS
+        or any(arg.startswith(flag + "=") for flag in ("--host", "--port", "--ai", "--model"))
         or bool(target.GITHUB.match(arg))
         or Path(arg).expanduser().exists()
         or "/" in arg
@@ -32,7 +36,8 @@ def _looks_like_target(arg: str) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         argv.insert(0, "web")
@@ -183,7 +188,10 @@ def _run(args) -> int:
     sig_labels = {"valid": "signed:valid", "invalid": "signed:INVALID", "unsigned": "unsigned"}
     for entry in entries:
         marker = sig_labels.get(entry.get("signature_status", "unsigned"), "unsigned")
-        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  [{marker}]  {entry['draft']}")
+        print(
+            f"{entry.get('time', '')}  {str(entry.get('event', '')):<21} "
+            f"{str(entry.get('path', '')):<24} {entry.get('by', '')}  [{marker}]  {entry.get('draft', '')}"
+        )
     print("The log is intact." if intact else "WARNING: someone has edited the log.")
     return 0 if intact else 1
 
@@ -244,6 +252,7 @@ def _export(space: Workspace, args) -> int:
 def _plan(space: Workspace, args) -> int:
     text = space.plan()
     if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8", newline="\n")
         print(f"Wrote {args.output.resolve()}")
     else:
@@ -308,7 +317,8 @@ def _approve(reviews: review.Reviews, args) -> int:
         print("Nothing was changed.")
         return 1
     reviews.approve(args.draft_id, args.by, record["after_sha256"])
-    print(f"Applied to {reviews.project.root / record['path']}.")
+    dest_root = reviews.project.state_dir if record.get("kind") == "migration" else reviews.project.root
+    print(f"Applied to {dest_root / record['path']}.")
     return 0
 
 

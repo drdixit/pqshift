@@ -68,9 +68,12 @@ class _Reader(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for item in node.names:
-            module = item.name.removeprefix(ASYMMETRIC + ".")
-            if module in CLASSICAL_MODULES and item.asname:
-                self.modules[item.asname] = module
+            if item.name == ASYMMETRIC and item.asname:
+                self.asymmetric_aliases.add(item.asname)
+            elif item.name.startswith(ASYMMETRIC + "."):
+                module = item.name.removeprefix(ASYMMETRIC + ".")
+                if module in CLASSICAL_MODULES and item.asname:
+                    self.modules[item.asname] = module
 
     def _type_position(self, node):
         if node is not None:
@@ -197,7 +200,84 @@ def is_legacy(scope: str) -> bool:
 
 # Other languages. Indentation is enough to tell which declaration a line sits in.
 
-_LEGACY_NAME = re.compile(r"\b_*legacy\w*\s*[(=:{<]|\b(?:class|object|struct|interface|enum|module|impl)\s+_*legacy", re.IGNORECASE)
+_LEGACY_NAME = re.compile(
+    r"\b_*legacy\w*\s*[(=:{<]|\b(?:def\s+(?:self\.)?|(?:class|object|struct|interface|enum|module|impl|fn|func|function|fun)\s+)_*legacy",
+    re.IGNORECASE,
+)
+
+
+def legacy_only_import(tree: ast.AST, line: int) -> bool:
+    """True if classical bindings imported on `line` are only referenced inside _legacy_* code (or type hints)."""
+    pqc_imports = {"mlkem", "mldsa", "MLKEM768PrivateKey", "MLKEM768PublicKey", "MLKEM1024PrivateKey", "MLKEM1024PublicKey", "MLDSA65PrivateKey", "MLDSA65PublicKey", "MLDSA87PrivateKey", "MLDSA87PublicKey"}
+    bound: set[str] = set()
+    exported: set[str] = set()
+    for node in getattr(tree, "body", []):
+        value = None
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
+        ):
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "__all__":
+            value = node.value
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            exported.update(
+                item.value
+                for item in value.elts
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and node.lineno <= line <= (node.end_lineno or node.lineno):
+            mod = node.module if isinstance(node, ast.ImportFrom) else ""
+            is_asymmetric = (mod or "").startswith(ASYMMETRIC)
+            for item in node.names:
+                if item.name != "*":
+                    if is_asymmetric and item.name in pqc_imports:
+                        continue
+                    bound.add(item.asname or (item.name.split(".")[0] if isinstance(node, ast.Import) else item.name))
+    if not bound:
+        return False
+    used_legacy = False
+    used_live = bool(bound & exported)
+
+    def visit(node: ast.AST, in_legacy: bool, in_annotation: bool) -> None:
+        nonlocal used_legacy, used_live
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_legacy = in_legacy or is_legacy(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    visit(dec, next_legacy, False)
+                for arg in (*node.args.posonlyargs, *node.args.args, node.args.vararg, *node.args.kwonlyargs, node.args.kwarg):
+                    if arg and arg.annotation:
+                        visit(arg.annotation, next_legacy, True)
+                for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                    visit(default, next_legacy, False)
+                if node.returns:
+                    visit(node.returns, next_legacy, True)
+                for stmt in node.body:
+                    visit(stmt, next_legacy, False)
+            else:
+                for dec in node.decorator_list:
+                    visit(dec, next_legacy, False)
+                for base in (*node.bases, *node.keywords):
+                    visit(base, next_legacy, False)
+                for stmt in node.body:
+                    visit(stmt, next_legacy, False)
+            return
+        if isinstance(node, ast.AnnAssign):
+            visit(node.annotation, in_legacy, True)
+            if node.value is not None:
+                visit(node.value, in_legacy, in_annotation)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound and not in_annotation:
+            if in_legacy:
+                used_legacy = True
+            else:
+                used_live = True
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_legacy, in_annotation)
+
+    visit(tree, False, False)
+    return used_legacy and not used_live
 _DECLARES = re.compile(
     r"^\s*(?:@\w+\s*)?(?:(?:public|private|protected|internal|static|final|const|let|var|val|export|async|pub(?:\(\w+\))?|override|readonly)\s+)*"
     r"(?:function|def|fun|func|fn|class|object|const|let|var|val|static|private|[\w<>\[\],.?*&]+\s+)[^=(]*\b_*legacy", re.IGNORECASE,
@@ -223,7 +303,7 @@ def in_legacy(lines: list[str], number: int) -> bool:
     depth = _indent(line)
     for above in reversed(lines[: number - 1]):
         stripped = above.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith(("#", "//", "/*", "*/")) or stripped == "*" or stripped.startswith("* "):
             continue
         if _indent(above) >= depth:
             continue

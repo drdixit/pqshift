@@ -90,3 +90,12 @@ def test_new_records_use_the_current_algorithm_even_with_old_keys_around(legacy,
     record = seal()
     assert record["alg"] == module.ALG
     assert open_(record) == plain
+
+
+def test_encoding_unb64_rejects_non_base64_characters():
+    from bank.encoding import b64, unb64
+
+    valid = b64(b"hello")
+    assert unb64(valid) == b"hello"
+    with pytest.raises(ValueError):
+        unb64(valid + "!")

@@ -27,6 +27,12 @@ function working(item, more) {
     below: ui.steps && timeline(steps, `${item.path} job`) });
 }
 
+function noAI(state) {
+  if (!state.ai?.providers?.length) return card({ key: "off", title: words.off, body: state.ai?.message && state.ai.message !== `${words.off}.` && h("p", {}, state.ai.message) });
+  return card({ key: "signin", title: words.signIn, body: h("p", {}, signingIn(state) ? text.settings.inProgress : words.signInBody),
+    main: button(words.signInGo, () => { ui.open.set("settings ai", true); go("settings"); }) });
+}
+
 export function aiScreen() {
   const { state } = store;
   const { working: busy, now, next, rest } = groups();
@@ -35,6 +41,7 @@ export function aiScreen() {
   const at = chosen && place(chosen);
   if (at === "working") return working(chosen, waiting[0]);
   if (at === "you") {
+    if (!state.can_draft && (state.jobs[chosen.path]?.error || chosen.draft?.status === "failed")) return noAI(state);
     return card({ key: `${chosen.path} ready`, file: chosen, title: state.jobs[chosen.path]?.error ? text.you.stopped : chosen.draft?.status === "failed" ? text.you.failed : words.ready,
       main: button(words.decide, () => go("you", { you: chosen.path })), other: waiting[0] && button(words.next, () => go("ai", { ai: waiting[0].path }), "sec") });
   }
@@ -49,11 +56,7 @@ export function aiScreen() {
   if (!item.draftable) {
     return card({ key: `${item.path} person`, file: item, title: words.person, body: [h("p", {}, words.personBody), note, h("p", {}, rich(advice(item)))], links });
   }
-  if (!state.can_draft) {
-    if (!state.ai?.providers?.length) return card({ key: "off", title: words.off, body: state.ai?.message && state.ai.message !== `${words.off}.` && h("p", {}, state.ai.message) });
-    return card({ key: "signin", title: words.signIn, body: h("p", {}, signingIn(state) ? text.settings.inProgress : words.signInBody),
-      main: button(words.signInGo, () => { ui.open.set("settings ai", true); go("settings"); }) });
-  }
+  if (!state.can_draft) return noAI(state);
   const last = item.draft?.status === "rejected" ? item.draft : null;
   return card({ key: `${item.path} start`, file: item, title: words.title, body: [
     last ? [h("p", {}, words.sentBack(last.reviewer)), h("p", { class: "soft" }, last.reason)] : h("p", {}, words.risk(item.algorithms, item.facts?.signs_only)), note],

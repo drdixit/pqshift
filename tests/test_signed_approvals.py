@@ -173,6 +173,48 @@ def test_corrupted_key_file_raises_instead_of_silently_downgrading(project, tmp_
         reviews.approve(rec["id"], "Priya", rec["after_sha256"])
 
 
+def test_web_and_cli_reject_unsigned_approval_when_required(project, tmp_path, monkeypatch):
+    import io
+    import time
+    from pqshift.web import app as web_app
+
+    monkeypatch.setenv("PQSHIFT_HOME", str(tmp_path / "pqhome"))
+    toml = project.root / "pqshift.toml"
+    toml.write_text(
+        toml.read_text(encoding="utf-8").replace("[policy]\n", "[policy]\nrequire_signed_approval = true\n"),
+        encoding="utf-8",
+    )
+    proj = config.load(project.root)
+    rec = _save_ready_draft(proj)
+    before = (proj.root / "app/vault.py").read_text(encoding="utf-8")
+
+    app = web_app.create_app(ai="off")
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.post("/api/open", json={"target": str(proj.root)}, headers=headers).status_code == 202
+    for _ in range(300):
+        if not client.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.05)
+
+    res = client.post(
+        "/api/approve",
+        json={"draft": rec["id"], "reviewer": "Priya", "sha256": rec["after_sha256"]},
+        headers=headers,
+    )
+    assert res.status_code == 409
+    assert "does not have a key" in res.get_json()["error"]
+    assert (proj.root / "app/vault.py").read_text(encoding="utf-8") == before
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("sys.stdin", FakeTTY("yes\n"))
+    assert cli.main(["approve", str(proj.root), rec["id"], "--by", "Priya"]) == 1
+    assert (proj.root / "app/vault.py").read_text(encoding="utf-8") == before
+
+
 def test_cli_log_and_web_api_and_ui_show_signature_markers(project, tmp_path, monkeypatch, capsys):
     import time
     from pqshift import review

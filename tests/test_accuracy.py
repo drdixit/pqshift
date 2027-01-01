@@ -20,8 +20,17 @@ def test_accuracy_samples_meet_required_coverage():
     py_safe = [item for item in safe if item["path"].startswith("python/")]
     assert len(py_vuln) >= 8 and len(py_safe) >= 8
 
-    for prefix in ("js/", "java/", "go/"):
-        assert any(item["path"].startswith(prefix) for item in labels), prefix
+    for prefix in ("js/", "java/", "go/", "c/", "rust/", "csharp/", "php/", "ruby/", "kotlin/", "swift/", "scala/", "config/"):
+        assert any(item["path"].startswith(prefix) and item["expected"] == "vulnerable" for item in labels), prefix
+        assert any(item["path"].startswith(prefix) and item["expected"] == "safe" for item in labels), prefix
+
+    labeled_paths = {item["path"] for item in labels}
+    sample_paths = {
+        p.relative_to(ACCURACY_DIR / "samples").as_posix()
+        for p in (ACCURACY_DIR / "samples").rglob("*")
+        if p.is_file()
+    }
+    assert labeled_paths == sample_paths
 
     for item in labels:
         assert (ACCURACY_DIR / "samples" / item["path"]).is_file(), item["path"]

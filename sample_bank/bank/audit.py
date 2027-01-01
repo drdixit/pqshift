@@ -47,14 +47,14 @@ class AuditTrail:
         """True only if every entry is intact and in its original order."""
         previous = ""
         for entry in self.entries:
-            if entry["alg"] != ALG or entry["body"]["previous"] != previous:
-                return False
             try:
+                if not isinstance(entry, dict) or entry.get("alg") != ALG or not isinstance(entry.get("body"), dict) or entry["body"].get("previous") != previous:
+                    return False
                 pem = self._keyring.get(entry["kid"], PURPOSE)
                 serialization.load_pem_private_key(pem, password=None).public_key().verify(
                     unb64(entry["signature"]), canonical(entry["body"]), _pss(), hashes.SHA256()
                 )
-            except (InvalidSignature, KeyError, ValueError):
+            except (InvalidSignature, KeyError, ValueError, TypeError):
                 return False
             previous = hashlib.sha256(canonical(entry)).hexdigest()
         return True

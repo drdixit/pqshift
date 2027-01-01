@@ -114,7 +114,7 @@ def evaluate(
     final = _bucket(
         "final",
         "Wider adoption",
-        'Other items ("Fix next", "Plan", and clean approvals)',
+        "Other items (medium-urgency, planned, and clean approvals)",
         project.milestones.final_deadline,
         other_items,
         approved,

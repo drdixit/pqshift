@@ -30,17 +30,29 @@ def create_app() -> Flask:
     ledger: list[dict] = []
 
     def current_customer() -> str:
-        customer = sessions.customer(request.headers.get("Authorization", "").removeprefix("Bearer "))
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            abort(401)
+        customer = sessions.customer(auth.removeprefix("Bearer "))
         return customer or abort(401)
+
+    def _json_object() -> dict:
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            abort(400)
+        return body
 
     @app.post("/login")
     def login():
-        body = request.get_json()
-        customer = CUSTOMERS.get(body.get("customer"))
-        if not customer or customer["pin"] != body.get("pin"):
+        body = _json_object()
+        cid, pin = body.get("customer"), body.get("pin")
+        if not isinstance(cid, str) or not isinstance(pin, str):
+            abort(400)
+        customer = CUSTOMERS.get(cid)
+        if not customer or customer["pin"] != pin:
             abort(401)
-        audit.append("login", {"customer": body["customer"]})
-        return jsonify(token=sessions.issue(body["customer"]))
+        audit.append("login", {"customer": cid})
+        return jsonify(token=sessions.issue(cid))
 
     @app.get("/balance")
     def balance():
@@ -49,7 +61,13 @@ def create_app() -> Flask:
     @app.post("/cards")
     def add_card():
         customer = current_customer()
-        record = cards.store(request.get_json()["number"])
+        number = _json_object().get("number")
+        if not isinstance(number, str):
+            abort(400)
+        number = number.strip()
+        if len(number) < 4:
+            abort(400)
+        record = cards.store(number)
         saved_cards.setdefault(customer, []).append(record)
         audit.append("card added", {"customer": customer, "last4": record["last4"]})
         return jsonify(last4=record["last4"]), 201
@@ -64,9 +82,9 @@ def create_app() -> Flask:
     @app.post("/transfers")
     def transfer():
         source = CUSTOMERS[current_customer()]["account"]
-        body = request.get_json()
+        body = _json_object()
         amount, target = body.get("amount"), body.get("to")
-        if type(amount) is not int or amount <= 0 or target not in accounts or target == source:
+        if type(amount) is not int or amount <= 0 or not isinstance(target, str) or target not in accounts or target == source:
             abort(400)
         if accounts[source] < amount:
             abort(409)

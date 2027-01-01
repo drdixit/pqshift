@@ -326,6 +326,7 @@ def test_migration_draft_approve_writes_to_state_and_runs_safely_on_fixture_copy
     # Prepare an isolated copy of sample_bank's legacy_records.json + already-migrated + tampered records
     fixture_data = json.loads((ROOT / "sample_bank" / "tests" / "fixtures" / "legacy_records.json").read_text(encoding="utf-8"))
     # Add an already-migrated card record and a deliberately tampered legacy card record
+    saved_bank = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "bank" or k.startswith("bank.")}
     sys.path.insert(0, str(bank))
     try:
         from bank.card_vault import CardVault
@@ -336,6 +337,9 @@ def test_migration_draft_approve_writes_to_state_and_runs_safely_on_fixture_copy
         fixture_data["keyring"] = kr.export()
     finally:
         sys.path.remove(str(bank))
+        for k in [m for m in sys.modules if m == "bank" or m.startswith("bank.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_bank)
 
     tampered = dict(fixture_data["records"]["card"])
     tampered["last4"] = "0000"  # breaks authentication check
@@ -393,3 +397,108 @@ def test_readme_documents_migrate_draft():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "migrate-draft" in readme
     assert "migrations/" in readme
+
+
+def test_migration_checks_block_keyword_open_and_sys_modules_and_allow_var_roundtrip(tmp_path):
+    from pqshift import migrate
+
+    bank = _bank_copy(tmp_path)
+    proj = config.load(bank)
+
+    for unsafe in (
+        'import os\nopen(file="/tmp/pwned", mode="w").write("x")\n',
+        'import sys\nsys.modules["os"].system("whoami")\n',
+        'def m():\n    return __builtins__["eval"]("1+1")\n',
+        'from pathlib import Path\ndef m():\n    return Path("/tmp/pwned").open("w")\n',
+        'from pathlib import Path\ndef m():\n    return Path("/tmp/pwned").open("wb")\n',
+        'import pathlib\ndef m():\n    return pathlib.os.system("whoami")\n',
+        'import tempfile\ndef m():\n    return tempfile._shutil.rmtree("/tmp/pwned")\n',
+    ):
+        res = migrate.check_script_safe(proj, "bank/card_vault.py", unsafe)
+        assert not res.passed, unsafe
+
+    read_only = 'from pathlib import Path\ndef m(p):\n    with Path(p).open("rb") as f:\n        return f.read()\n'
+    assert migrate.check_script_safe(proj, "bank/card_vault.py", read_only).passed
+
+    var_roundtrip = GOOD_MIGRATION_SCRIPT.replace(
+        'if vault.reveal(new_record) != plain:\n            raise ValueError("Round-trip verification failed before writing")',
+        'decrypted = vault.reveal(new_record)\n        if decrypted != plain:\n            raise ValueError("Round-trip verification failed before writing")',
+    )
+    assert var_roundtrip != GOOD_MIGRATION_SCRIPT
+    assert migrate.check_script_contract(var_roundtrip).passed
+
+    input_only = GOOD_MIGRATION_SCRIPT.replace(
+        'if vault.reveal(new_record) != plain:\n            raise ValueError("Round-trip verification failed before writing")',
+        'if plain == "":\n            raise ValueError("Round-trip verification failed before writing")',
+    )
+    assert input_only != GOOD_MIGRATION_SCRIPT
+    assert not migrate.check_script_contract(input_only).passed
+
+
+def test_cli_approve_migration_reports_state_dir_path(tmp_path, monkeypatch, capsys):
+    import io
+    from pqshift import migrate, scanner
+
+    bank = _bank_copy(tmp_path)
+    (bank / "bank" / "card_vault.py").write_text(UPGRADED_CARD_VAULT, encoding="utf-8")
+    proj = config.load(bank)
+    reviews = review.Reviews(proj)
+    site = scanner.Site("bank/card_vault.py", [], ["RSA"], ["encryption"], legacy_only=True)
+    draft = migrate.drafter.Draft(
+        GOOD_MIGRATION_SCRIPT,
+        "Migrates records.",
+        [],
+        [],
+        migrate.run_checks(proj, "bank/card_vault.py", GOOD_MIGRATION_SCRIPT),
+        1,
+        "test",
+    )
+    record = reviews.save(site, "", draft, kind="migration", source_path="bank/card_vault.py")
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("sys.stdin", FakeTTY("yes\n"))
+    assert cli.main(["approve", str(bank), record["id"], "--by", "Priya"]) == 0
+    out = capsys.readouterr().out
+    expected = proj.state_dir / record["path"]
+    assert expected.is_file()
+    assert f"Applied to {expected}." in out
+
+
+def test_migration_supports_src_layout_valueerror_and_boolean_verify(tmp_path):
+    from pqshift import migrate
+
+    (tmp_path / "src" / "bank").mkdir(parents=True)
+    (tmp_path / "src" / "bank" / "payments.py").write_text("ALG = 'ML-DSA-65'\n", encoding="utf-8")
+    (tmp_path / "pqshift.toml").write_text('[project]\nsource = ["src"]\n', encoding="utf-8")
+    proj = config.load(tmp_path)
+
+    src_script = '''\
+import argparse, json, os
+from pathlib import Path
+from bank.payments import ALG, PaymentSigner
+
+def run(inp: Path, out: Path | None, apply: bool):
+    recs = json.loads(inp.read_text(encoding="utf-8"))
+    signer = PaymentSigner()
+    counts = {"migrated": 0, "skipped": 0, "tampered": 0}
+    for rec in recs:
+        try:
+            signer.verify(rec)
+        except (ValueError, KeyError):
+            counts["tampered"] += 1
+            continue
+        new_rec = signer.seal(rec)
+        if signer.decrypt(new_rec) != rec:
+            raise ValueError("round-trip failed")
+        if not signer.verify(new_rec):
+            raise ValueError("verify failed")
+        counts["migrated"] += 1
+    if apply and out:
+        os.replace(out.with_suffix(".tmp"), out)
+    return "--apply" and "store_true" and ALG and counts
+'''
+    assert migrate.check_script_safe(proj, "src/bank/payments.py", src_script).passed
+    assert migrate.check_script_contract(src_script).passed

@@ -33,3 +33,5 @@ def test_bad_requests_are_refused(client):
         response = client.post("/transfers", json={"to": "NG-1002", "amount": amount}, headers=auth)
         assert response.status_code == status, amount
     assert client.get("/balance", headers=auth).get_json() == {"balance": 250_000}
+    padded = client.post("/cards", json={"number": " 12345678   "}, headers=auth)
+    assert padded.status_code == 201 and padded.get_json() == {"last4": "5678"}

@@ -16,7 +16,7 @@ NOT_STE = {
     "should", "may", "might", "need", "needs", "ensure", "check whether", "verify whether", "utilize", "via", "please", "fix", "once",
     "allow", "allows", "ship", "ships", "try again", "in order to", "a few", "upcoming", "currently", "just", "click", "failed",
 }
-SERVER = "antigravity claude claude_login config languages platform review rules scanner target triage workspace web/app".split()
+SERVER = "antigravity checks_other claude claude_login config languages milestones plan platform ranking review rules scanner signing steps target triage workspace web/app".split()
 # Text for the terminal, for the AI, or for a program that calls the API
 SKIP = (
     "Open this URL", "Paste the auth", "Reply is not", "Your previous reply", "Do not call any", "Return ", "Review page", "JSON body", "Unknown ", "Duplicate JSON", "Reserved ",
@@ -89,8 +89,13 @@ def test_the_server_text_follows_ste(module):
 
 def test_no_page_file_writes_its_own_sentences():
     """Sentences in the other files would escape the check above."""
+    sentence_patterns = (
+        r'"([A-Z][a-z]+(?: [\w\'’]+){2,}[.?!]?)"',
+        r"'([A-Z][a-z]+(?: [\w\"’]+){2,}[.?!]?)'",
+        r"`([A-Z][a-z]+(?: [\w'\"’]+){2,}[.?!]?)`",
+    )
     for file in (PACKAGE / "web/static").glob("*.js"):
         if file.name != "text.js":
             source = re.sub(r"/\*.*?\*/|(?<![:\"'])//.*", "", file.read_text(encoding="utf-8"))
-            found = [text for text in re.findall(r'"([A-Z][a-z]+(?: [\w\'’]+){2,}[.?!]?)"', source)]
+            found = [text for pattern in sentence_patterns for text in re.findall(pattern, source)]
             assert not found, f"{file.name}: {found}"

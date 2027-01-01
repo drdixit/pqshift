@@ -14,9 +14,10 @@ LABELS_PATH = HERE / "labels.json"
 
 def evaluate() -> dict:
     labels = json.loads(LABELS_PATH.read_text(encoding="utf-8"))
+    folders = tuple(sorted(p.name for p in SAMPLES_DIR.iterdir() if p.is_dir()))
     project = config.Project(
         root=SAMPLES_DIR,
-        source=("python", "js", "java", "go"),
+        source=folders,
         test_command=(),
         policy=config.Policy(),
         assets={},

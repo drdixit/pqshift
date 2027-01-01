@@ -25,8 +25,10 @@ function askAI(item, draft) {
   const again = store.state.can_draft;
   const send = async (event) => {
     event.preventDefault();
+    ui.name = ui.name.trim();
     kept.set("name", ui.name);
-    const reason = ui.wish.text.trim() + (point ? ` (${text.you.about} ${point})` : "");
+    const note = ui.wish.text.trim();
+    const reason = note ? (point ? `${note} (${text.you.about} ${point})` : note) : "";
     const restart = again && event.submitter?.name !== "only";
     if (!(await decide("reject", draft, { reason }))) return;
     ui.wish = null;
@@ -37,7 +39,7 @@ function askAI(item, draft) {
     point && h("div", { class: "body" }, h("p", {}, words.about), h("p", { class: "soft" }, rich(point))),
     h("form", { onsubmit: send },
       h("textarea", { name: "reason", rows: 3, required: true, "aria-label": words.wishField, placeholder: words.wishField, value: ui.wish.text, oninput: (event) => { ui.wish.text = event.target.value; } }),
-      !ui.name || ui.rename ? (ui.rename = true, nameField()) : null,
+      !ui.name.trim() || ui.rename ? (ui.rename = true, nameField()) : null,
       h("div", { class: "row main-row" }, h("button", { type: "submit", class: "pri", disabled: Boolean(ui.sending) }, again ? words.send : words.rejectStart),
         h("button", { type: "button", class: "sec", onclick: () => { Object.assign(ui, { wish: null, rename: false }); store.render(); } }, words.back)),
       again && h("div", { class: "links" }, h("button", { type: "submit", name: "only", class: "quiet" }, words.only))));
@@ -66,10 +68,11 @@ function review(item, draft) {
   }
   const passed = draft.checks.filter((check) => check.passed).length;
   const untested = draft.checks.some((check) => check.passed === null);
-  const asking = !ui.name || ui.rename;
+  const asking = !ui.name.trim() || ui.rename;
   if (asking) ui.rename = true;
   return h("form", { key: `${draft.id} end`, onsubmit: async (event) => {
     event.preventDefault();
+    ui.name = ui.name.trim();
     kept.set("name", ui.name);
     ui.rename = false;
     ui.you = item.path; // stay here, so the result shows

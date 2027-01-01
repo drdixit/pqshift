@@ -7,6 +7,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from pqshift import target
+
 
 @dataclass(frozen=True)
 class Language:
@@ -37,7 +39,7 @@ PEM export and import work as for other keys. If the project's Node version is o
   ml_kem768.keygen() -> { publicKey, secretKey }; ml_kem768.encapsulate(publicKey) -> { cipherText, sharedSecret };
   ml_kem768.decapsulate(cipherText, secretKey); ml_dsa65.sign(message, secretKey); ml_dsa65.verify(signature, message, publicKey)""",
     r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|interface|type|enum)\s+(\w+)|\bexports\.(\w+)\s*=",
-    r"child_process|\beval\s*\(|new Function\s*\(|\bfs\.\w+\s*\(|\bfetch\s*\(|\brequire\(\s*[^'\"\s]",
+    r"child_process|\beval\b|\bFunction\s*\(|\bfs\.\w+\s*\(|\bfetch\s*\(|\bimport\s*\(|\brequire\(\s*[^'\"\s]|['\"](?:node:)?(?:fs|fs/promises|child_process|vm|net|http|https|dgram|worker_threads|module)['\"]|\bprocess\.(?:getBuiltinModule|binding|dlopen|mainModule)\b",
 )
 
 _JVM_API = """\
@@ -171,7 +173,7 @@ BUILD_FILES = re.compile(
 def of(path: str) -> Language | None:
     """Return the language of a file, or None if pqshift can't draft a change to it."""
     name = PurePosixPath(path).name.lower()
-    if name in CONFIG_NAMES or name.startswith("dockerfile.") or name.endswith(".dockerfile") or BUILD_FILES.search(path):
+    if name in CONFIG_NAMES or name.startswith(("dockerfile.", "dockerfile-", "containerfile.", "containerfile-")) or name.endswith(".dockerfile") or BUILD_FILES.search(path):
         return CONFIG
     suffix = PurePosixPath(path).suffix.lower()
     return BY_SUFFIX.get(suffix) or (CONFIG if suffix in CONFIG_SUFFIXES else None)
@@ -211,11 +213,12 @@ def _command(here: Path, root: Path) -> list[str] | None:
     package = here / "package.json"
     if package.is_file():
         try:
-            script = json.loads(package.read_text(encoding="utf-8")).get("scripts", {}).get("test", "")
+            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts")
+            script = scripts.get("test", "") if isinstance(scripts, dict) else ""
         except (ValueError, AttributeError, OSError):
             script = ""
-        if script and "no test specified" not in script:
-            return [shutil.which("npm") or "npm", "test"]
+        if isinstance(script, str) and script and "no test specified" not in script:
+            return [target.which("npm") or "npm", "test"]
     if (here / "go.mod").is_file():
         return ["go", "test", "./..."]
     if (here / "Cargo.toml").is_file():
@@ -223,8 +226,8 @@ def _command(here: Path, root: Path) -> list[str] | None:
     for wrapper, build in (("gradlew.bat" if sys.platform == "win32" else "gradlew", "gradle"), ("mvnw.cmd" if sys.platform == "win32" else "mvnw", "maven")):
         if (here / wrapper).is_file():
             return [str(Path(".") / wrapper), "test"] if build == "gradle" else [str(Path(".") / wrapper), "-q", "test"]
-    if (here / "pom.xml").is_file() and shutil.which("mvn"):
-        return [shutil.which("mvn"), "-q", "test"]
+    if (here / "pom.xml").is_file() and target.which("mvn"):
+        return [target.which("mvn"), "-q", "test"]
     if any(here.glob("*.sln")) or any(here.glob("*.slnx")) or any(here.glob("*Test*.csproj")):
         return ["dotnet", "test", "--nologo"]
     if (here / "manage.py").is_file():

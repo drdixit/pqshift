@@ -8,7 +8,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import mldsa
 
@@ -173,12 +173,12 @@ def verify_entry(entry: dict) -> str:
     try:
         sig_bytes = base64.b64decode(sig_b64.encode("ascii"), validate=True)
         pub = serialization.load_pem_public_key(pub_pem.encode("ascii"))
-    except (ValueError, TypeError, UnicodeEncodeError):
+    except (ValueError, TypeError, UnicodeEncodeError, UnsupportedAlgorithm):
         return INVALID
     if not isinstance(pub, mldsa.MLDSA65PublicKey):
         return INVALID
     try:
         pub.verify(sig_bytes, canonical_payload(entry), SIGNING_CONTEXT)
-    except (InvalidSignature, ValueError, TypeError):
+    except (InvalidSignature, ValueError, TypeError, UnsupportedAlgorithm):
         return INVALID
     return VALID
